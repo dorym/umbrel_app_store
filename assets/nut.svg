@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <title>UPS Monitor</title>
+  <rect width="256" height="256" rx="52" fill="#102833"/>
+  <rect x="44" y="81" width="160" height="94" rx="17" fill="none" stroke="#71e7bd" stroke-width="10"/>
+  <path d="M209 113h12v30h-12" fill="#71e7bd"/>
+  <path d="M132 91l-34 43h27l-8 31 37-46h-28z" fill="#eaffed"/>
+</svg>

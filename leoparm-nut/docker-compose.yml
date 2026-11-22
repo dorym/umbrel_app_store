@@ -1,0 +1,25 @@
+version: "3.7"
+services:
+  app_proxy:
+    environment:
+      APP_HOST: leoparm-nut_server_1
+      APP_PORT: 3000
+  server:
+    image: python:3.13.18-slim-bookworm@sha256:a5a7017efc5969e00ae2b91c8eb0631049a569652aa4ffc4501769049ae45c72
+    command: ["python", "-B", "/app/dashboard.py"]
+    init: true
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    # The owner of Umbrel's data directory can vary by installation.
+    cap_add: [DAC_OVERRIDE]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      UMBREL_APP_PASSWORD: ${APP_PASSWORD}
+    volumes:
+      - ${APP_DATA_DIR}/data:/data
+      - ${APP_DATA_DIR}/dashboard.py:/app/dashboard.py:ro
+      - ${APP_DATA_DIR}/monitor.py:/app/monitor.py:ro
+      - ${APP_DATA_DIR}/install.sh:/app/install.sh:ro
+      - ${APP_DATA_DIR}/pre-start:/app/pre-start:ro
+      - ${APP_DATA_DIR}/leoparm-nut-monitor.service:/app/leoparm-nut-monitor.service:ro

@@ -1,8 +1,12 @@
 # LeoParm's Apps
 
-An independent Umbrel community app store containing **MediaDec** (`leoparm-mediadec`) and **Tradeshow** (`leoparm-tradeshow`). This is not an official Umbrel app-store submission.
+An independent Umbrel community app store containing **MediaDec** (`leoparm-mediadec`), **Tradeshow** (`leoparm-tradeshow`) and **UPS Monitor (NUT)** (`leoparm-nut`). This is not an official Umbrel app-store submission.
 
-## Compatibility and status
+## UPS Monitor (NUT) 0.1.0
+
+Monitors a trusted NUT server and shows the host monitor's status, charge, and configuration in Umbrel. The dashboard is available on port `3066` through Umbrel. Install the app first, then install the host bundle manually and verify dry-run operation before enabling shutdown. See [UPS Monitor setup and safety instructions](docs/nut.md).
+
+## MediaDec compatibility and status
 
 - Requires **umbrelOS 2.0 or newer** for configurable folder access.
 - **x86_64 / linux/amd64 only.** The published image does not contain a linux/arm64 application image; ARM devices are unsupported. An attestation entry marked `unknown/unknown` is not another supported architecture. This is an intentional community-package limitation, not compliance with the official store's dual-architecture requirement.

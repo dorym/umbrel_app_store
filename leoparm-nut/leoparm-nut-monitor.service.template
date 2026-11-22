@@ -1,0 +1,22 @@
+[Unit]
+Description=Umbrel UPS Monitor (NUT)
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I -B /home/umbrel/umbrel/custom-hooks/leoparm-nut/monitor.py --data-dir /home/umbrel/umbrel/app-data/leoparm-nut/data --arm-file /home/umbrel/umbrel/custom-hooks/leoparm-nut/armed
+Restart=always
+RestartSec=15s
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ReadWritePaths=-/home/umbrel/umbrel/app-data/leoparm-nut/data
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+UMask=0022
+TasksMax=16
+MemoryMax=128M

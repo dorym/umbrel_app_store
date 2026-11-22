@@ -21,7 +21,7 @@ class StoreTests(unittest.TestCase):
 
     def test_mediadec_manifest_with_expanded_inventory(self):
         manifest = self.load_yaml(APP / "umbrel-app.yml")
-        self.assertEqual(sorted(p.parent.name for p in ROOT.glob("*/umbrel-app.yml")), [APP_ID, "leoparm-tradeshow"])
+        self.assertEqual(sorted(p.parent.name for p in ROOT.glob("*/umbrel-app.yml")), [APP_ID, "leoparm-nut", "leoparm-tradeshow"])
         self.assertEqual(manifest["id"], APP_ID)
         self.assertTrue(manifest["id"].startswith(self.load_yaml(ROOT / "umbrel-app-store.yml")["id"] + "-"))
         self.assertEqual(manifest["manifestVersion"], 2.0)

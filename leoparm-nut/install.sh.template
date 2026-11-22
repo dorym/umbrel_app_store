@@ -1,0 +1,39 @@
+#!/bin/sh
+# Run from the directory containing all four reviewed host files.
+set -eu
+umask 022
+if [ "$(id -u)" != 0 ]; then
+    printf '%s\n' 'Run on the Umbrel host with: sudo /bin/sh ./install.sh' >&2
+    exit 1
+fi
+if [ ! -d /run/systemd/system ] || [ ! -d /home/umbrel/umbrel/app-data/leoparm-nut/data ] || [ ! -x /usr/bin/python3 ]; then
+    printf '%s\n' 'Requires the Umbrel host, an installed UPS Monitor app in internal storage, systemd and /usr/bin/python3 (3.9+).' >&2
+    exit 1
+fi
+/usr/bin/python3 -I -c 'import sys; sys.exit(sys.version_info < (3, 9))'
+for file in monitor.py pre-start leoparm-nut-monitor.service; do
+    if [ ! -f "${file:?}" ] || [ -L "${file:?}" ]; then
+        printf 'Missing or symlinked bundle file: %s\n' "${file:?}" >&2
+        exit 1
+    fi
+done
+if [ -L /home/umbrel/umbrel/custom-hooks ] || [ -L /home/umbrel/umbrel/custom-hooks/leoparm-nut ]; then
+    printf '%s\n' 'Refusing a symlinked custom-hooks or leoparm-nut directory.' >&2
+    exit 1
+fi
+mkdir -p /home/umbrel/umbrel/custom-hooks
+install -d -m 0700 -o root -g root /home/umbrel/umbrel/custom-hooks/leoparm-nut
+rm -f /home/umbrel/umbrel/custom-hooks/leoparm-nut/armed
+if [ -f /run/systemd/system/leoparm-nut-monitor.service ]; then
+    /usr/bin/systemctl stop leoparm-nut-monitor.service
+fi
+install -m 0600 -o root -g root monitor.py leoparm-nut-monitor.service /home/umbrel/umbrel/custom-hooks/leoparm-nut/
+install -m 0755 -o root -g root pre-start /home/umbrel/umbrel/custom-hooks/leoparm-nut-start
+if [ ! -e /home/umbrel/umbrel/custom-hooks/pre-start ] && [ ! -L /home/umbrel/umbrel/custom-hooks/pre-start ]; then
+    install -m 0755 -o root -g root pre-start /home/umbrel/umbrel/custom-hooks/pre-start
+elif [ ! -f /home/umbrel/umbrel/custom-hooks/pre-start ] || [ -L /home/umbrel/umbrel/custom-hooks/pre-start ] || ! cmp -s pre-start /home/umbrel/umbrel/custom-hooks/pre-start; then
+    printf '%s\n' 'Kept the existing pre-start hook. For automatic startup, add this line before any unconditional exit, unless already present:' \
+        '/bin/sh /home/umbrel/umbrel/custom-hooks/leoparm-nut-start'
+fi
+/bin/sh /home/umbrel/umbrel/custom-hooks/leoparm-nut-start
+printf '%s\n' 'Monitor start queued in dry-run mode. Check: sudo systemctl status leoparm-nut-monitor.service'

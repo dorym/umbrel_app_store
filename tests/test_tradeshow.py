@@ -62,7 +62,7 @@ class TradeshowPackageTests(unittest.TestCase):
 
     def test_inventory_and_browser_ports_preserve_mediadec(self):
         manifests = [yaml.safe_load(p.read_text()) for p in ROOT.glob("*/umbrel-app.yml")]
-        self.assertEqual(sorted(m["id"] for m in manifests), ["leoparm-mediadec", APP_ID])
+        self.assertEqual(sorted(m["id"] for m in manifests), ["leoparm-mediadec", "leoparm-nut", APP_ID])
         self.assertEqual(len({m["port"] for m in manifests}), len(manifests))
         mediadec = next(m for m in manifests if m["id"] == "leoparm-mediadec")
         self.assertEqual(mediadec["version"], "0.1.7-umbrel.1")

@@ -1,0 +1,6 @@
+#!/bin/sh
+# Umbrel runs this hook with a time limit. Queue the independent unit; do not poll here.
+set -eu
+/usr/bin/install -m 0644 /home/umbrel/umbrel/custom-hooks/leoparm-nut/leoparm-nut-monitor.service /run/systemd/system/leoparm-nut-monitor.service
+/usr/bin/systemctl daemon-reload
+/usr/bin/systemctl start --no-block leoparm-nut-monitor.service

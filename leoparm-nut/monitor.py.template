@@ -1,0 +1,423 @@
+"""Host-side Network UPS Tools monitor (Python 3.9+)."""
+
+import argparse
+import ipaddress
+import json
+import math
+import os
+import re
+import secrets
+import socket
+import stat
+import subprocess
+import sys
+import time
+from contextlib import contextmanager
+
+
+_CONFIG_FIELDS = {'host', 'ups', 'port', 'threshold', 'enabled'}
+_HOST_LABEL = re.compile(r'[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?')
+_UPS_NAME = re.compile(r'[A-Za-z0-9_.-]{1,128}')
+
+
+def config(value):
+    """Validate dashboard settings; raise ValueError on invalid input."""
+    if (not isinstance(value, dict) or not _CONFIG_FIELDS <= value.keys()
+            or value.keys() - _CONFIG_FIELDS - {'revision'}):
+        raise ValueError('invalid configuration fields')
+    host = value['host']
+    if not isinstance(host, str) or not 1 <= len(host) <= 253:
+        raise ValueError('invalid host')
+    if ':' in host:
+        try:
+            if '%' in host:
+                raise ValueError
+            ipaddress.IPv6Address(host)
+        except ValueError:
+            raise ValueError('invalid host') from None
+    elif not all(_HOST_LABEL.fullmatch(label) for label in host.removesuffix('.').split('.')):
+        raise ValueError('invalid host')
+    if not isinstance(value['ups'], str) or not _UPS_NAME.fullmatch(value['ups']):
+        raise ValueError('invalid UPS name')
+    for name, minimum, maximum in (('port', 1, 65535), ('threshold', 1, 100)):
+        number = value[name]
+        if type(number) is not int or not minimum <= number <= maximum:
+            raise ValueError('invalid ' + name)
+    if type(value['enabled']) is not bool:
+        raise ValueError('invalid enabled flag')
+    revision = value.get('revision', 0)
+    if type(revision) is not int or revision < 0:
+        raise ValueError('invalid revision')
+    return dict(value, revision=revision)
+
+
+_JSON_MODES = {'config.json': 0o600, 'status.json': 0o644}
+_JSON_LIMIT = 16384
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+@contextmanager
+def _directory(directory):
+    if type(directory) is int:
+        yield directory
+        return
+    path = os.fsdecode(directory).rstrip('/')
+    if not path or os.path.basename(path) in {'.', '..'}:
+        raise ValueError('explicit data directory required')
+    fd = os.open(path, _DIR_FLAGS)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _unique_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError('duplicate JSON key')
+    return result
+
+
+def _invalid_constant(_):
+    raise ValueError('invalid JSON constant')
+
+
+def read_json(directory, name):
+    """Read bounded UTF-8 JSON from a regular app file; raise OSError/ValueError."""
+    if name not in _JSON_MODES:
+        raise ValueError('invalid app file name')
+    with _directory(directory) as directory_fd:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+        with os.fdopen(fd, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > _JSON_LIMIT:
+                raise ValueError('invalid app file')
+            raw = stream.read(_JSON_LIMIT + 1)
+    if len(raw) > _JSON_LIMIT:
+        raise ValueError('app file exceeds limit')
+    try:
+        return json.loads(raw.decode('utf-8'), object_pairs_hook=_unique_object,
+                          parse_constant=_invalid_constant)
+    except (ValueError, RecursionError):
+        raise ValueError('invalid app JSON') from None
+
+
+def write_json(directory, name, value):
+    """Atomically replace an app file without following destination or temp symlinks."""
+    if name not in _JSON_MODES:
+        raise ValueError('invalid app file name')
+    raw = (json.dumps(value, allow_nan=False, separators=(',', ':')) + '\n').encode('utf-8')
+    if len(raw) > _JSON_LIMIT:
+        raise ValueError('app file exceeds limit')
+    with _directory(directory) as directory_fd:
+        temp = '.' + name + '.' + secrets.token_hex(16)
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                     0o600, dir_fd=directory_fd)
+        try:
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(raw)
+                stream.flush()
+                os.fchmod(stream.fileno(), _JSON_MODES[name])
+                os.fsync(stream.fileno())
+                expected = os.fstat(stream.fileno())
+                actual = os.stat(temp, dir_fd=directory_fd, follow_symlinks=False)
+                if not os.path.samestat(expected, actual) or actual.st_nlink != 1:
+                    raise OSError('app temporary file changed')
+                os.replace(temp, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+                actual = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                if not os.path.samestat(expected, actual):
+                    raise OSError('app destination file changed')
+        finally:
+            try:
+                os.unlink(temp, dir_fd=directory_fd)
+            except FileNotFoundError:
+                pass
+
+
+POLL_SECONDS = 15
+NUT_TIMEOUT = 8
+LOW_SAMPLES = 3
+_REPLY_LIMIT = 512
+_CHARGE = re.compile(rb'[0-9]{1,3}(?:\.[0-9]{1,6})?')
+_BATTERY_FLAGS = frozenset({'OB', 'LB', 'DISCHRG', 'RB'})
+_KNOWN_FLAGS = _BATTERY_FLAGS | {
+    'ALARM', 'BOOST', 'BYPASS', 'CAL', 'CHRG', 'COMM', 'FSD', 'NOCOMM', 'OFF',
+    'OL', 'OVER', 'TEST', 'TICK', 'TOCK', 'TRIM',
+}
+
+
+def _status_flags(status):
+    flags = status.split(' ')
+    unique = frozenset(flags)
+    if len(flags) != len(unique) or not unique <= _KNOWN_FLAGS:
+        raise ValueError('invalid UPS status')
+    return unique
+
+
+def _on_battery(status):
+    flags = _status_flags(status)
+    return 'OB' in flags and flags <= _BATTERY_FLAGS
+
+
+def _remaining(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError
+    return remaining
+
+
+def _get_var(connection, ups, name, deadline):
+    # RFC 9271 sections 4.1 and 4.2.4.6. Neither value needs escaping.
+    target = (ups + ' ' + name).encode('ascii')
+    connection.settimeout(_remaining(deadline))
+    connection.sendall(b'GET VAR ' + target + b'\n')
+    raw = bytearray()
+    while len(raw) <= _REPLY_LIMIT:
+        connection.settimeout(_remaining(deadline))
+        chunk = connection.recv(_REPLY_LIMIT + 1 - len(raw))
+        if not chunk:
+            break
+        raw.extend(chunk)
+        if b'\n' in chunk:
+            break
+    prefix = b'VAR ' + target + b' "'
+    if (len(raw) > _REPLY_LIMIT or not raw.startswith(prefix)
+            or not raw.endswith(b'"\n')):
+        raise ValueError('invalid NUT reply')
+    return raw[len(prefix):-2]
+
+
+def _probe(host, ups, port, deadline):
+    with socket.create_connection((host, port), timeout=_remaining(deadline)) as connection:
+        raw_charge = _get_var(connection, ups, 'battery.charge', deadline)
+        if not _CHARGE.fullmatch(raw_charge):
+            raise ValueError('invalid battery charge')
+        charge = float(raw_charge)
+        if not 0 <= charge <= 100:
+            raise ValueError('invalid battery charge')
+        status = _get_var(connection, ups, 'ups.status', deadline).decode('ascii')
+        _status_flags(status)
+    return charge, status
+
+
+def _probe_command(args):
+    try:
+        host, ups, port, deadline = args
+        cfg = config(dict(host=host, ups=ups, port=int(port), threshold=1, enabled=True))
+        sample = _probe(cfg['host'], cfg['ups'], cfg['port'], float(deadline))
+    except (OSError, ValueError):
+        return 1
+    print(json.dumps(sample))
+    return 0
+
+
+def poll_nut(cfg, timeout=NUT_TIMEOUT):
+    """Fetch a validated sample under one deadline, including system DNS resolution."""
+    deadline = time.monotonic() + timeout
+    try:
+        cmd = [sys.executable, '-I', '-B', os.path.abspath(__file__), '_nut_probe',
+               cfg['host'], cfg['ups'], str(cfg['port']), str(deadline)]
+        result = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, check=True,
+                                timeout=_remaining(deadline))
+        _remaining(deadline)
+        charge, status = json.loads(result.stdout)
+        if type(charge) not in (int, float) or not 0 <= charge <= 100:
+            raise ValueError
+        _status_flags(status)
+        return charge, status
+    except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
+        raise ValueError('NUT sample unavailable') from None
+
+
+def policy_bytes(cfg):
+    return (' '.join(str(cfg[key]) for key in ('host', 'ups', 'port', 'threshold')) + '\n').encode('ascii')
+
+
+def arm_marker(path, cfg):
+    """Return the identity of the root approval only for its exact shutdown policy."""
+    if cfg is None or os.geteuid() != 0:
+        return None
+    directory, name = os.path.split(path)
+    if not directory or name in {'', '.', '..'}:
+        return None
+    try:
+        with _directory(directory) as directory_fd:
+            parent = os.fstat(directory_fd)
+            if parent.st_uid != 0 or parent.st_mode & 0o022:
+                return None
+            expected = policy_bytes(cfg)
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+            with os.fdopen(fd, 'rb') as stream:
+                info = os.fstat(fd)
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+                        or info.st_mode & 0o022 or info.st_nlink != 1
+                        or info.st_size != len(expected) or stream.read(len(expected) + 1) != expected):
+                    return None
+                return info.st_dev, info.st_ino, info.st_ctime_ns
+    except (OSError, ValueError):
+        return None
+
+
+def _poweroff():
+    subprocess.run(['/usr/bin/systemctl', 'poweroff'], check=True, timeout=15,
+                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL)
+
+
+def _clock():
+    # Unlike CLOCK_MONOTONIC, this detects sample expiry across host suspend.
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
+def _settings(directory_fd):
+    try:
+        return config(read_json(directory_fd, 'config.json')), None
+    except FileNotFoundError:
+        return None, 'unconfigured'
+    except (OSError, ValueError):
+        return None, 'invalid-config'
+
+
+class Monitor:
+    def __init__(self, data_dir, arm_file, *, poll=poll_nut, arm=arm_marker,
+                 poweroff=_poweroff, clock=_clock):
+        self.data_dir, self.arm_file = data_dir, arm_file
+        self.poll, self.arm, self.poweroff, self.clock = poll, arm, poweroff, clock
+        self.identity = None
+        self.requested = False
+        self.reset()
+
+    def reset(self):
+        self.low_samples = 0
+        self.last_low = None
+
+    def publish(self, fd, cfg, armed, state, charge=None, ups_status=None):
+        report = dict(timestamp=int(time.time()), state=state, charge=charge,
+                      ups_status=ups_status, low_samples=self.low_samples,
+                      armed=armed is not None, revision=cfg['revision'] if cfg else None)
+        write_json(fd, 'status.json', report)
+
+    def unchanged(self, fd, cfg, armed):
+        # The current path, not a directory moved away during the poll, must own the decision.
+        with _directory(self.data_dir) as current:
+            if not os.path.samestat(os.fstat(fd), os.fstat(current)):
+                raise OSError('app directory changed')
+        observed, reason = _settings(fd)
+        marker = self.arm(self.arm_file, observed)
+        if observed == cfg and marker == armed:
+            return True
+        self.reset()
+        state = reason or ('paused' if not observed['enabled'] else 'settings-changed')
+        self.publish(fd, observed, marker, state)
+        return False
+
+    def measure(self, cfg, start):
+        charge, ups_status = self.poll(cfg)
+        now = self.clock()
+        if (type(charge) not in (int, float) or not 0 <= charge <= 100
+                or not isinstance(ups_status, str) or not 0 <= now - start <= NUT_TIMEOUT):
+            raise ValueError('invalid or stale NUT sample')
+        on_battery = _on_battery(ups_status)
+        return now, charge, ups_status, on_battery, on_battery and charge <= cfg['threshold']
+
+    def tick(self):
+        try:
+            with _directory(self.data_dir) as fd:
+                self._tick(fd)
+        except (OSError, ValueError):
+            self.reset()
+            print('NUT monitor: app data unavailable', file=sys.stderr, flush=True)
+
+    def _tick(self, fd):
+        cfg, reason = _settings(fd)
+        armed = self.arm(self.arm_file, cfg)
+        directory = os.fstat(fd)
+        identity = cfg, armed, directory.st_dev, directory.st_ino
+        if identity != self.identity:
+            self.reset()
+            self.identity = identity
+        if reason or not cfg['enabled']:
+            self.reset()
+            self.publish(fd, cfg, armed, reason or 'paused')
+            return
+
+        try:
+            now, charge, status, battery, low = self.measure(cfg, self.clock())
+        except (ValueError, OSError):
+            self.reset()
+            if self.unchanged(fd, cfg, armed):
+                self.publish(fd, cfg, armed, 'disconnected')
+            return
+        if not self.unchanged(fd, cfg, armed):
+            return
+
+        if (self.last_low is not None
+                and not 0 <= now - self.last_low <= POLL_SECONDS + NUT_TIMEOUT + 2):
+            self.reset()
+        if low:
+            self.low_samples = min(self.low_samples + 1, LOW_SAMPLES)
+            self.last_low = now
+        else:
+            self.reset()
+
+        state = 'on-battery' if battery else 'not-on-battery'
+        if self.low_samples == LOW_SAMPLES:
+            if armed is None:
+                state = 'dry-run'
+            elif self.requested:
+                state = 'shutdown-requested'
+            else:
+                self.guard_and_poweroff(fd, cfg, armed)
+                return
+        # Round for the dashboard only; the cutoff uses the exact validated reading.
+        self.publish(fd, cfg, armed, state, math.ceil(charge), status)
+
+    def guard_and_poweroff(self, fd, cfg, armed):
+        start = self.clock()
+        try:
+            _, charge, status, battery, low = self.measure(cfg, start)
+        except (ValueError, OSError):
+            self.reset()
+            if self.unchanged(fd, cfg, armed):
+                self.publish(fd, cfg, armed, 'disconnected')
+            return
+        if not self.unchanged(fd, cfg, armed):
+            return
+        if not low:
+            self.reset()
+            state = 'on-battery' if battery else 'not-on-battery'
+            self.publish(fd, cfg, armed, state, math.ceil(charge), status)
+            return
+        self.publish(fd, cfg, armed, 'shutdown-requested', math.ceil(charge), status)
+        if not self.unchanged(fd, cfg, armed):
+            return
+        if not 0 <= self.clock() - start <= NUT_TIMEOUT:
+            self.reset()
+            self.publish(fd, cfg, armed, 'disconnected')
+            return
+        try:
+            self.poweroff()
+        except (OSError, subprocess.SubprocessError):
+            self.reset()
+            self.publish(fd, cfg, armed, 'shutdown-failed', math.ceil(charge), status)
+        else:
+            self.requested = True
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description='Watch a NUT UPS and optionally power off Umbrel.')
+    parser.add_argument('--data-dir', required=True)
+    parser.add_argument('--arm-file', required=True)
+    args = parser.parse_args(argv)
+    monitor = Monitor(args.data_dir, args.arm_file)
+    while True:
+        start = _clock()
+        monitor.tick()
+        time.sleep(max(0, POLL_SECONDS - (_clock() - start)))
+
+
+if __name__ == '__main__':
+    if sys.argv[1:2] == ['_nut_probe']:
+        sys.exit(_probe_command(sys.argv[2:]))
+    main()
