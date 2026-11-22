@@ -9,7 +9,6 @@ import math
 import os
 from pathlib import Path
 import secrets
-import stat
 import threading
 import time
 from urllib.parse import parse_qs
@@ -22,12 +21,7 @@ DEFAULT_CONFIG = {
 }
 MAX_FORM_BYTES = 8192
 STALE_AFTER = 60
-DOWNLOADS = {
-    '/downloads/' + name: name for name in (
-        'monitor.py', 'install.sh', 'pre-start', 'leoparm-nut-monitor.service',
-    )
-}
-MAX_DOWNLOAD_BYTES = 1024 * 1024
+STALE_SETTINGS = 'Settings changed since this page loaded. Review the current settings and try again.'
 STYLE = '''<style>
 :root {color-scheme: light dark; font: 1rem/1.5 system-ui, sans-serif}
 body {margin: 0; background: Canvas; color: CanvasText}
@@ -50,11 +44,10 @@ class StaleSettings(Exception):
 
 
 class DashboardServer(ThreadingHTTPServer):
-    def __init__(self, address, data_dir, package_dir, password):
+    def __init__(self, address, data_dir, password):
         if len(password) < 16:
             raise ValueError('a per-install dashboard password is required')
         self.data_dir = Path(data_dir)
-        self.package_dir = Path(package_dir)
         self.login = b64encode(('admin:' + password).encode('utf-8'))
         self.csrf = secrets.token_urlsafe(32)
         self.config_lock = threading.Lock()
@@ -147,15 +140,27 @@ def status_details(data_dir, settings):
             + (pending if awaiting_revision else '') + f'<dl>{rows}</dl>')
 
 
-def page(settings, token, details, error=''):
+def page(settings, token, details, error='', *, names=None):
     def field(name, label, kind='text', limits=''):
         return (f'<label>{label}<input type="{kind}" name="{name}" '
                 f'value="{escape(str(settings[name]))}" {limits}></label>')
 
     selected = ' checked' if settings['enabled'] else ''
     message = f'<p role="alert">{escape(error)}</p>' if error else ''
-    downloads = ''.join(f'<li><a href="{path}" download>{name}</a></li>'
-                        for path, name in DOWNLOADS.items())
+    ups_limits = 'maxlength="128" required'
+    choices = ''
+    if names is not None:
+        if not names:
+            notice = 'No UPS names found. Check host connectivity or enter a UPS name manually.'
+        elif len(names) == 1:
+            notice = 'One UPS name found and filled in. Settings have not been saved.'
+        else:
+            notice = 'Choose a suggested UPS name in the UPS name field, or enter one manually.'
+            ups_limits += ' list="ups-names"'
+            options = ''.join(f'<option value="{escape(name)}"></option>' for name in names)
+            choices = f'<datalist id="ups-names">{options}</datalist>'
+        message += f'<p role="status">{escape(notice)}</p>'
+
     return f'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -170,24 +175,26 @@ def page(settings, token, details, error=''):
 {message}
 <form method="post" action="/settings">
 <input type="hidden" name="csrf" value="{escape(token)}">
-<input type="hidden" name="revision" value="{settings['revision']}">
+<input type="hidden" name="revision" value="{escape(str(settings['revision']))}">
 {field('host', 'NUT server host', limits='maxlength="253" required')}
-{field('ups', 'UPS name', limits='maxlength="128" required')}
+{field('ups', 'UPS name', limits=ups_limits)}
+{choices}
 {field('port', 'NUT server port', 'number', 'min="1" max="65535" required')}
 {field('threshold', 'Shutdown threshold (%)', 'number', 'min="1" max="100" required')}
 <label><input type="checkbox" name="enabled" value="1"{selected}> Enable monitoring</label>
 <p>To pause polling and shutdown decisions, clear the checkbox and save. To resume, check it and save.</p>
 <p>The monitor runs in dry-run mode unless these exact NUT server, UPS and threshold settings are approved on the host.</p>
 <button type="submit">Save settings</button>
+<button type="submit" formaction="/discover" formnovalidate>Find UPS names</button>
 </form>
 </section>
 <section>
 <h2>Install the host monitor</h2>
-<p>The dashboard cannot shut down Umbrel by itself. Download all four files into the same directory on the Umbrel host:</p>
-<ul>{downloads}</ul>
-<p>Use the Umbrel <strong>host terminal</strong>, not the app terminal. From the directory with the four downloads, run <code>sudo /bin/sh ./install.sh</code>.</p>
+<p>The dashboard cannot shut down Umbrel by itself. In Umbrel, open Settings → Advanced Settings → Terminal, then open the <strong>host terminal</strong>, not App.</p>
+<p>First run <code>cd /home/umbrel/umbrel/app-data/leoparm-nut/payload</code>. From that directory, run <code>sudo /bin/sh ./install.sh</code>.</p>
+<p>To remove the host monitor before uninstalling the app, open the host terminal again, change to the same payload directory, and run <code>sudo /bin/sh ./uninstall.sh</code>.</p>
 <p>The host monitor shares its settings and status under <code>/home/umbrel/umbrel/app-data/leoparm-nut/data</code>.</p>
-<p>See the <a href="https://github.com/dorym/umbrel_app_store/blob/main/docs/nut.md">package README</a> for the host install and arming commands. If you already have a <code>pre-start</code> hook, follow the README to add the required line manually if needed.</p>
+<p>See the <a href="https://github.com/dorym/umbrel_app_store/blob/main/docs/nut.md">UPS monitor documentation</a> for installation, arming, and removal.</p>
 <p>Keep Require Umbrel login enabled for this app.</p>
 </section>
 </main></body></html>'''
@@ -234,14 +241,19 @@ class Handler(BaseHTTPRequestHandler):
                           headers=(('WWW-Authenticate', 'Basic realm="UPS Monitor"'),))
         return False
 
-    def render(self, code=200, error=''):
+    def render(self, code=200, error='', *, draft=None, names=None):
         try:
             settings = self.server.settings()
         except (OSError, ValueError, RecursionError):
             settings = DEFAULT_CONFIG.copy()
             error = error or 'Invalid or unreadable settings. Save valid settings to replace them.'
+        if draft is not None and draft['revision'] != settings['revision']:
+            # Never carry a newer revision into an older draft, even if settings
+            # change while the network request is in flight.
+            code, error = 409, f'{STALE_SETTINGS} Refresh status to load them.'
         details = status_details(self.server.data_dir, settings)
-        body = page(settings, self.server.csrf, details, error).encode('utf-8', errors='replace')
+        body = page(settings if draft is None else draft, self.server.csrf, details, error, names=names)
+        body = body.encode('utf-8', errors='replace')
         self.send_payload(code, body, 'text/html; charset=utf-8')
 
     def do_GET(self):
@@ -249,36 +261,15 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == '/':
             self.render()
-        elif self.path in DOWNLOADS:
-            self.download(DOWNLOADS[self.path])
         else:
             self.send_error(404)
 
     do_HEAD = do_GET
 
-    def download(self, name):
-        # No path derived from user input and no fallback to mutable shared data.
-        try:
-            fd = os.open(self.server.package_dir / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            with os.fdopen(fd, 'rb') as stream:
-                info = os.fstat(stream.fileno())
-                if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_DOWNLOAD_BYTES:
-                    self.send_error(404)
-                    return
-                payload = stream.read(MAX_DOWNLOAD_BYTES + 1)
-        except OSError:
-            self.send_error(404)
-            return
-        if len(payload) > MAX_DOWNLOAD_BYTES:
-            self.send_error(404)
-            return
-        self.send_payload(200, payload, 'application/octet-stream',
-                          (('Content-Disposition', f'attachment; filename="{name}"'),))
-
     def do_POST(self):
         if not self.authorize():
             return
-        if self.path != '/settings':
+        if self.path not in ('/settings', '/discover'):
             self.send_error(404)
             return
         lengths = self.headers.get_all('Content-Length', [])
@@ -325,18 +316,19 @@ class Handler(BaseHTTPRequestHandler):
                 or form.get('enabled') not in (None, ['1'])):
             self.send_error(400)
             return
+        values = {name: form[name][0] for name in fields}
+        values['enabled'] = 'enabled' in form
         try:
-            values = {name: form[name][0] for name in fields}
-            for name in ('port', 'threshold', 'revision'):
-                number = values[name]
-                if not number.isascii() or not number.isdecimal() or len(number) > (20 if name == 'revision' else 5):
-                    raise ValueError('invalid number')
-                values[name] = int(number)
-            values['enabled'] = 'enabled' in form
+            values['revision'] = form_int(values['revision'], 20)
+            if self.path == '/discover':
+                self.discover(values)
+                return
+            for name in ('port', 'threshold'):
+                values[name] = form_int(values[name], 5)
             expected_revision = values.pop('revision')
             self.server.save_settings(values, expected_revision)
         except StaleSettings:
-            self.render(409, 'Settings changed since this page loaded. Review the current settings and try again.')
+            self.render(409, STALE_SETTINGS)
             return
         except ValueError:
             self.render(400, 'Invalid settings. Check the host, UPS name, port and threshold.')
@@ -346,11 +338,29 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.send_payload(303, headers=(('Location', '/'),))
 
+    def discover(self, draft):
+        try:
+            port = form_int(draft['port'], 5)
+            if not draft['host'].strip() or not 1 <= port <= 65535:
+                raise ValueError('missing host or invalid port')
+            names = monitor.discover_ups(draft['host'], port)
+        except ValueError:
+            self.render(400, 'Could not find UPS names. Check host connectivity or enter a UPS name manually.',
+                        draft=draft)
+            return
+        if len(names) == 1:
+            draft['ups'] = names[0]
+        self.render(draft=draft, names=names)
 
-def make_server(host='0.0.0.0', port=3000, data_dir='/data', package_dir=None, *, password):
-    if package_dir is None:
-        package_dir = Path(__file__).resolve().parent
-    return DashboardServer((host, port), data_dir, package_dir, password)
+
+def form_int(value, max_digits):
+    if not value.isascii() or not value.isdecimal() or len(value) > max_digits:
+        raise ValueError('invalid number')
+    return int(value)
+
+
+def make_server(host='0.0.0.0', port=3000, data_dir='/data', *, password):
+    return DashboardServer((host, port), data_dir, password)
 
 
 def main():

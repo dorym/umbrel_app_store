@@ -2,15 +2,15 @@ manifestVersion: 2.0
 id: leoparm-nut
 category: developer
 name: UPS Monitor (NUT)
-version: "0.1.0"
+version: "0.1.1"
 tagline: Monitor a network UPS and shut down Umbrel safely
 icon: https://raw.githubusercontent.com/dorym/umbrel_app_store/main/assets/nut.svg
 description: >-
-  See UPS charge and status, set a shutdown threshold, and pause or resume
-  monitoring. Requires a separate manual host installation of the bundled
-  pre-start hook and systemd monitor. The host monitor starts in dry-run mode;
-  real shutdown is enabled separately on the Umbrel host. Keep Umbrel login enabled.
-releaseNotes: "Initial release. Includes dry run, status dashboard and host installer."
+  Find the UPS names advertised by your NUT server, see battery status, and set
+  a shutdown threshold. Install the separate host monitor from the local app
+  payload directory. The host monitor starts in dry-run mode; real shutdown
+  is enabled separately on the Umbrel host. Keep Umbrel login enabled.
+releaseNotes: "Adds UPS name discovery and local host install and uninstall scripts."
 developer: LeoParm
 website: https://github.com/dorym/umbrel_app_store/blob/main/docs/nut.md
 repo: https://github.com/dorym/umbrel_nut_app

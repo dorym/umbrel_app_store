@@ -10,22 +10,18 @@ This community app displays the host monitor's connection status, charge, UPS fl
 
 ## First setup — dry-run
 
-1. In the Umbrel community store **LeoParm's Apps**, install **UPS Monitor (NUT)**. Open it via Umbrel's HTTPS launcher. In the dashboard's browser sign-in prompt, enter **`admin`** and the per-install app password shown by Umbrel. Enter the NUT host and UPS name, and leave monitoring paused until you have reviewed the host installation.
-2. The dashboard offers the four host files for download. You can also copy the rendered files directly on the host into a fresh staging directory you control:
+1. In the Umbrel community store **LeoParm's Apps**, install **UPS Monitor (NUT)**. Open it via Umbrel's HTTPS launcher. In the dashboard's browser sign-in prompt, enter **`admin`** and the per-install app password shown by Umbrel. Enter your NUT server's IP address or hostname and TCP port (normally `3493`), then choose **Find UPS names**. If it finds one name, it fills in the UPS field; if it finds several, choose the one that powers Umbrel. Discovery only queries the server you entered and doesn't save or arm anything. You can also type the UPS name if the server does not allow listing or isn't reachable from the dashboard container. Save the settings with monitoring paused until you have reviewed the host installation.
+2. Start the app so Umbrel prepares the `payload` directory. Open **Settings → Advanced Settings → Terminal → Umbrel** (the host terminal, not the app terminal) or use SSH to the host:
 
    ```sh
-   stage=$(mktemp -d "$HOME/leoparm-nut-setup.XXXXXX")
-   cd "$stage"
-   for file in install.sh pre-start monitor.py leoparm-nut-monitor.service; do
-     cp "/home/umbrel/umbrel/app-data/leoparm-nut/$file" . || break
-   done
+   cd /home/umbrel/umbrel/app-data/leoparm-nut/payload
    ls -l
    ```
 
-3. Review all four files before executing anything as root. Run `sudo /bin/sh ./install.sh` from that staging directory. It installs reviewed copies separate from app data, queues the systemd service, and leaves real shutdown disarmed. If a pre-start hook already exists and is not the same file, manually add this line **before any unconditional exit** in your existing hook (only once). Keep that hook executable; do not replace another hook or edit a symlink without reviewing it:
+3. Review the packaged files before executing anything as root. Run `sudo /bin/sh ./install.sh` from the payload directory. It installs reviewed copies separate from app data, queues the systemd service, and leaves real shutdown disarmed. If a pre-start hook already exists and is not the same file, manually add this guarded line **before any unconditional exit** in your existing hook (only once). Keep that hook executable; do not replace another hook or edit a symlink without reviewing it:
 
    ```sh
-   /bin/sh /home/umbrel/umbrel/custom-hooks/leoparm-nut-start
+   if [ -x /home/umbrel/umbrel/custom-hooks/leoparm-nut-start ]; then /bin/sh /home/umbrel/umbrel/custom-hooks/leoparm-nut-start; fi
    ```
 
    The hook queues `leoparm-nut-monitor.service` and exits; polling is never performed inside the boot hook. The host service uses a runtime unit recreated by the hook on each boot, not `systemctl enable`. While disarmed, reboot at a convenient time and confirm the dashboard sees a fresh heartbeat again.
@@ -67,9 +63,16 @@ A UPS/NUT server that is down, signals stale driver data with a protocol error, 
 
 ## Upgrades and removal
 
-App updates don't replace any host executable automatically. To update the host bundle, pause, disarm, review the new files and rerun the installer, then repeat dry-run verification before arming. Use matching versions of the dashboard and host bundle. If you set up the boot hook manually, confirm it still references the helper.
+App updates refresh the payload when the app starts, but don't replace the separately installed host executables. To update the host bundle, pause and disarm, review the new files under `payload`, and rerun `sudo /bin/sh ./install.sh` from that directory. Repeat dry-run verification before arming. If you set up the boot hook manually, confirm it still references the helper. The dashboard can discover UPS names without reinstalling the host monitor.
 
-Before uninstalling, disarm and stop the host service. If `pre-start` was created solely for this app, remove it after checking its contents. If you already had a hook, remove only the invocation of `leoparm-nut-start`. Then remove `/home/umbrel/umbrel/custom-hooks/leoparm-nut-start`, the dedicated `/home/umbrel/umbrel/custom-hooks/leoparm-nut` directory and `/run/systemd/system/leoparm-nut-monitor.service`; run `sudo systemctl daemon-reload`. This cleanup is intentionally not done by the app.
+Run the host uninstaller **before** removing the app in Umbrel:
+
+```sh
+cd /home/umbrel/umbrel/app-data/leoparm-nut/payload
+sudo /bin/sh ./uninstall.sh
+```
+
+The script disarms the monitor, stops its service and removes its managed host files. It does not erase app settings or edit an unrelated or locally modified `pre-start` file. If you manually added a call to `leoparm-nut-start`, remove just that line from your own hook; the script disarms but refuses to delete the helper while the shared hook still refers to it. If it reports systemd drop-ins, review those overrides on the host before stopping or removing the service. Finish the host cleanup before removing the app in Umbrel.
 
 ## References
 

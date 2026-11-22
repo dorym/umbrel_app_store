@@ -1,0 +1,41 @@
+#!/bin/sh
+# Umbrel has already rendered the top-level templates. Publish only this
+# allowlist. The app container has no payload mount; this lifecycle hook only
+# stages files and does not install or start the host monitor.
+set -eu
+umask 022
+app=${APP_DATA_DIR:?APP_DATA_DIR must be set by Umbrel}
+payload="$app/payload"
+set -- install.sh uninstall.sh pre-start monitor.py leoparm-nut-monitor.service
+
+if [ -L "$payload" ]; then
+    printf 'Refusing symlinked NUT payload directory: %s\n' "$payload" >&2
+    exit 1
+fi
+for file do
+    if [ -L "$app/$file" ] || [ ! -f "$app/$file" ]; then
+        printf 'Missing or symlinked rendered NUT payload file: %s\n' "$file" >&2
+        exit 1
+    fi
+    if [ ! -L "$payload/$file" ] && [ -d "$payload/$file" ]; then
+        printf 'Refusing directory at NUT payload destination: %s\n' "$payload/$file" >&2
+        exit 1
+    fi
+done
+mkdir -p -- "$payload"
+
+# Prepare all files before replacing any. Rename each complete file in place;
+# never follow a stale destination symlink or copy into a destination directory.
+stage=$(mktemp -d -- "$payload/.stage.XXXXXXXX")
+cleanup() {
+    for file do rm -f -- "$stage/$file"; done
+    rmdir -- "$stage"
+}
+trap 'cleanup "$@"' EXIT
+trap 'exit 1' HUP INT TERM
+for file do
+    install -m 0644 -- "$app/$file" "$stage/$file"
+done
+for file do
+    mv -fT -- "$stage/$file" "$payload/$file"
+done

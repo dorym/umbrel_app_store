@@ -20,12 +20,7 @@ _HOST_LABEL = re.compile(r'[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?')
 _UPS_NAME = re.compile(r'[A-Za-z0-9_.-]{1,128}')
 
 
-def config(value):
-    """Validate dashboard settings; raise ValueError on invalid input."""
-    if (not isinstance(value, dict) or not _CONFIG_FIELDS <= value.keys()
-            or value.keys() - _CONFIG_FIELDS - {'revision'}):
-        raise ValueError('invalid configuration fields')
-    host = value['host']
+def _validate_host(host):
     if not isinstance(host, str) or not 1 <= len(host) <= 253:
         raise ValueError('invalid host')
     if ':' in host:
@@ -37,12 +32,25 @@ def config(value):
             raise ValueError('invalid host') from None
     elif not all(_HOST_LABEL.fullmatch(label) for label in host.removesuffix('.').split('.')):
         raise ValueError('invalid host')
+
+
+def _validate_port(port):
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError('invalid port')
+
+
+def config(value):
+    """Validate dashboard settings; raise ValueError on invalid input."""
+    if (not isinstance(value, dict) or not _CONFIG_FIELDS <= value.keys()
+            or value.keys() - _CONFIG_FIELDS - {'revision'}):
+        raise ValueError('invalid configuration fields')
+    _validate_host(value['host'])
     if not isinstance(value['ups'], str) or not _UPS_NAME.fullmatch(value['ups']):
         raise ValueError('invalid UPS name')
-    for name, minimum, maximum in (('port', 1, 65535), ('threshold', 1, 100)):
-        number = value[name]
-        if type(number) is not int or not minimum <= number <= maximum:
-            raise ValueError('invalid ' + name)
+    _validate_port(value['port'])
+    threshold = value['threshold']
+    if type(threshold) is not int or not 1 <= threshold <= 100:
+        raise ValueError('invalid threshold')
     if type(value['enabled']) is not bool:
         raise ValueError('invalid enabled flag')
     revision = value.get('revision', 0)
@@ -138,6 +146,14 @@ POLL_SECONDS = 15
 NUT_TIMEOUT = 8
 LOW_SAMPLES = 3
 _REPLY_LIMIT = 512
+_LIST_LINE_LIMIT = 2048  # Includes the terminating LF.
+_LIST_ROW_LIMIT = 128
+# An unquoted NUT token followed by a quoted printable ASCII field. NUT also
+# escapes hashes in descriptions, in addition to quotes and backslashes.
+_LIST_ROW = re.compile(
+    rb'UPS ([!\x24-\x3c\x3e-\x5b\x5d-\x7e]+) '
+    rb'"(?:[\x20-\x21\x23-\x5b\x5d-\x7e]|\\["#\\])*"'
+)
 _CHARGE = re.compile(rb'[0-9]{1,3}(?:\.[0-9]{1,6})?')
 _BATTERY_FLAGS = frozenset({'OB', 'LB', 'DISCHRG', 'RB'})
 _KNOWN_FLAGS = _BATTERY_FLAGS | {
@@ -228,6 +244,80 @@ def poll_nut(cfg, timeout=NUT_TIMEOUT):
         return charge, status
     except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
         raise ValueError('NUT sample unavailable') from None
+
+
+def _list_lines(connection, deadline):
+    pending = bytearray()
+    while True:
+        end = pending.find(b'\n')
+        if end >= 0:
+            yield bytes(pending[:end])
+            del pending[:end + 1]
+            continue
+        if len(pending) == _LIST_LINE_LIMIT:
+            raise ValueError
+        connection.settimeout(_remaining(deadline))
+        chunk = connection.recv(_LIST_LINE_LIMIT - len(pending))
+        if not chunk:
+            raise ValueError  # EOF before a complete line and list terminator.
+        pending.extend(chunk)
+
+
+def _list_ups(host, port, deadline):
+    # RFC 9271 section 4.2.7.6: issue only LIST UPS, with no credentials.
+    with socket.create_connection((host, port), timeout=_remaining(deadline)) as connection:
+        connection.settimeout(_remaining(deadline))
+        connection.sendall(b'LIST UPS\n')
+        lines = _list_lines(connection, deadline)
+        if next(lines) != b'BEGIN LIST UPS':
+            raise ValueError
+        names = {}
+        for row in range(_LIST_ROW_LIMIT + 1):
+            line = next(lines)
+            if line == b'END LIST UPS':
+                return list(names)
+            match = _LIST_ROW.fullmatch(line)
+            if row == _LIST_ROW_LIMIT or not match:
+                raise ValueError
+            name = match[1].decode('ascii')
+            if _UPS_NAME.fullmatch(name):
+                names[name] = None
+
+
+def _discover_command(args):
+    try:
+        host, port, deadline = args
+        port = int(port)
+        _validate_host(host)
+        _validate_port(port)
+        names = _list_ups(host, port, float(deadline))
+    except (OSError, ValueError):
+        return 1
+    print(json.dumps(names))
+    return 0
+
+
+def discover_ups(host, port):
+    """Return safe advertised IDs in server order; raise ValueError on failure."""
+    _validate_host(host)
+    _validate_port(port)
+    deadline = time.monotonic() + NUT_TIMEOUT
+    # As for poll_nut, a killable child puts system DNS under the same deadline.
+    try:
+        cmd = [sys.executable, '-I', '-B', os.path.abspath(__file__), '_nut_discover',
+               host, str(port), str(deadline)]
+        result = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, check=True,
+                                timeout=_remaining(deadline))
+        _remaining(deadline)
+        names = json.loads(result.stdout)
+        if (not isinstance(names, list) or len(names) > _LIST_ROW_LIMIT
+                or any(not isinstance(name, str) or not _UPS_NAME.fullmatch(name)
+                       for name in names)):
+            raise ValueError
+        return names
+    except (OSError, subprocess.SubprocessError, ValueError):
+        raise ValueError('NUT discovery unavailable') from None
 
 
 def policy_bytes(cfg):
@@ -420,4 +510,6 @@ def main(argv=None):
 if __name__ == '__main__':
     if sys.argv[1:2] == ['_nut_probe']:
         sys.exit(_probe_command(sys.argv[2:]))
+    if sys.argv[1:2] == ['_nut_discover']:
+        sys.exit(_discover_command(sys.argv[2:]))
     main()

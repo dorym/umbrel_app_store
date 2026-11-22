@@ -20,6 +20,3 @@ services:
       - ${APP_DATA_DIR}/data:/data
       - ${APP_DATA_DIR}/dashboard.py:/app/dashboard.py:ro
       - ${APP_DATA_DIR}/monitor.py:/app/monitor.py:ro
-      - ${APP_DATA_DIR}/install.sh:/app/install.sh:ro
-      - ${APP_DATA_DIR}/pre-start:/app/pre-start:ro
-      - ${APP_DATA_DIR}/leoparm-nut-monitor.service:/app/leoparm-nut-monitor.service:ro

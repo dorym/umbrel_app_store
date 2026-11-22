@@ -1,9 +1,14 @@
 #!/bin/sh
-# Run from the directory containing all four reviewed host files.
+# Run manually as root from the staged payload after reviewing all five files.
+# Staging is not a signature check: trust the app publisher and host staging
+# directory before running anything here as root. Do not race an app update.
 set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
 umask 022
-if [ "$(id -u)" != 0 ]; then
-    printf '%s\n' 'Run on the Umbrel host with: sudo /bin/sh ./install.sh' >&2
+if [ "$(id -u)" != 0 ] || [ "$(pwd -P)" != /home/umbrel/umbrel/app-data/leoparm-nut/payload ]; then
+    printf '%s\n' 'Review the staged host files, then run from the payload directory on the Umbrel host:' \
+        'cd /home/umbrel/umbrel/app-data/leoparm-nut/payload && sudo /bin/sh ./install.sh' >&2
     exit 1
 fi
 if [ ! -d /run/systemd/system ] || [ ! -d /home/umbrel/umbrel/app-data/leoparm-nut/data ] || [ ! -x /usr/bin/python3 ]; then
@@ -27,13 +32,21 @@ rm -f /home/umbrel/umbrel/custom-hooks/leoparm-nut/armed
 if [ -f /run/systemd/system/leoparm-nut-monitor.service ]; then
     /usr/bin/systemctl stop leoparm-nut-monitor.service
 fi
-install -m 0600 -o root -g root monitor.py leoparm-nut-monitor.service /home/umbrel/umbrel/custom-hooks/leoparm-nut/
-install -m 0755 -o root -g root pre-start /home/umbrel/umbrel/custom-hooks/leoparm-nut-start
+# Save the reviewed file fingerprints outside app data for safe removal, even
+# if an app update stages different files before the host is uninstalled.
+receipt=$(mktemp /home/umbrel/umbrel/custom-hooks/leoparm-nut/.receipt.XXXXXXXX)
+trap 'rm -f -- "${receipt:?}"' EXIT
+trap 'exit 1' HUP INT TERM
+sha256sum -- monitor.py pre-start leoparm-nut-monitor.service > "${receipt:?}"
+install -m 0600 -o root -g root -T monitor.py /home/umbrel/umbrel/custom-hooks/leoparm-nut/monitor.py
+install -m 0600 -o root -g root -T leoparm-nut-monitor.service /home/umbrel/umbrel/custom-hooks/leoparm-nut/leoparm-nut-monitor.service
+install -m 0755 -o root -g root -T pre-start /home/umbrel/umbrel/custom-hooks/leoparm-nut-start
 if [ ! -e /home/umbrel/umbrel/custom-hooks/pre-start ] && [ ! -L /home/umbrel/umbrel/custom-hooks/pre-start ]; then
-    install -m 0755 -o root -g root pre-start /home/umbrel/umbrel/custom-hooks/pre-start
+    install -m 0755 -o root -g root -T pre-start /home/umbrel/umbrel/custom-hooks/pre-start
 elif [ ! -f /home/umbrel/umbrel/custom-hooks/pre-start ] || [ -L /home/umbrel/umbrel/custom-hooks/pre-start ] || ! cmp -s pre-start /home/umbrel/umbrel/custom-hooks/pre-start; then
-    printf '%s\n' 'Kept the existing pre-start hook. For automatic startup, add this line before any unconditional exit, unless already present:' \
-        '/bin/sh /home/umbrel/umbrel/custom-hooks/leoparm-nut-start'
+    printf '%s\n' 'Kept the existing pre-start hook. For automatic startup, put this guarded line before any unconditional exit (replace a legacy unguarded call; do not add a second call):' \
+        'if [ -x /home/umbrel/umbrel/custom-hooks/leoparm-nut-start ]; then /bin/sh /home/umbrel/umbrel/custom-hooks/leoparm-nut-start; fi'
 fi
+mv -fT -- "${receipt:?}" /home/umbrel/umbrel/custom-hooks/leoparm-nut/install.sha256
 /bin/sh /home/umbrel/umbrel/custom-hooks/leoparm-nut-start
 printf '%s\n' 'Monitor start queued in dry-run mode. Check: sudo systemctl status leoparm-nut-monitor.service'

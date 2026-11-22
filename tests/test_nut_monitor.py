@@ -1,3 +1,4 @@
+import errno
 import importlib.machinery
 import importlib.util
 import json
@@ -196,6 +197,135 @@ class NutTests(unittest.TestCase):
             started = time.monotonic()
             with self.assertRaisesRegex(ValueError, 'NUT sample unavailable'):
                 self.monitor.poll_nut(BASE, timeout=0.6)
+            self.assertTrue(marker.is_file())
+            self.assertLess(time.monotonic() - started, 2)
+
+
+class DiscoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.monitor = load_monitor()
+
+    def query(self, *fragments, delay: float = 0):
+        commands = []
+        with socket.socket() as server:
+            server.bind(('127.0.0.1', 0))
+            server.listen()
+            server.settimeout(2)
+            host, port = server.getsockname()
+
+            def serve():
+                connection, _ = server.accept()
+                with connection, connection.makefile('rb') as reader:
+                    connection.settimeout(2)
+                    commands.append(reader.readline())
+                    try:
+                        for fragment in fragments:
+                            time.sleep(delay)
+                            connection.sendall(fragment)
+                        connection.shutdown(socket.SHUT_WR)
+                        commands.extend(reader)
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+                    except OSError as error:
+                        if error.errno != errno.ENOTCONN:
+                            raise
+
+            worker = threading.Thread(target=serve, daemon=True)
+            worker.start()
+            started = time.monotonic()
+            try:
+                result = self.monitor.discover_ups(host, port)
+            except ValueError as error:
+                result = str(error)
+            elapsed = time.monotonic() - started
+            worker.join(2)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(commands, [b'LIST UPS\n'])
+        return result, elapsed
+
+    def test_returns_advertised_ids_from_one_read_only_command(self):
+        reply = (b'BEGIN LIST UPS\nUPS secondary-1 "Server room"\n'
+                 b'UPS Primary_2.a "Rack \\"A\\" on floor 2, \\#4, path C:\\\\ups"\n'
+                 b'UPS backup ""\nEND LIST UPS\n')
+        result, _ = self.query(reply[:7], reply[7:49], reply[49:])
+        self.assertEqual(result, ['secondary-1', 'Primary_2.a', 'backup'])
+
+    def test_filters_unsafe_ids_and_repeated_names(self):
+        result, _ = self.query(b'BEGIN LIST UPS\nUPS <script> "discard"\n'
+                               b'UPS safe_id "Other UPS"\nUPS safe_id "Duplicate"\n'
+                               b'UPS ' + b'x' * 129 + b' "discard"\n'
+                               b'UPS ' + b'x' * 128 + b' "kept"\nEND LIST UPS\n')
+        self.assertEqual(result, ['safe_id', 'x' * 128])
+
+    def test_empty_list(self):
+        result, _ = self.query(b'BEGIN LIST UPS\nEND LIST UPS\n')
+        self.assertEqual(result, [])
+
+    def test_validates_endpoint_before_spawning_child(self):
+        for host, port in ((None, 3493), ('a' * 254, 3493), ('foo\nbar', 3493),
+                           ('foo/24', 3493), ('https://foo', 3493), ('[::1]', 3493),
+                           ('foo', 0), ('foo', 65536), ('foo', True), ('foo', '3493')):
+            with self.subTest(host=host, port=port), mock.patch.object(subprocess, 'run') as run:
+                with self.assertRaisesRegex(ValueError, r'invalid (host|port)'):
+                    self.monitor.discover_ups(host, port)
+                run.assert_not_called()
+
+    def test_rejects_malformed_or_incomplete_replies_without_returning_partial_results(self):
+        start = b'BEGIN LIST UPS\nUPS good "Correct row"\n'
+        end = b'END LIST UPS\n'
+        for reply in (b'ERR private-message\n', b'BEGIN LIST VAR\n' + end,
+                      b'BEGIN LIST UPS\r\n' + end, start, start + end[:-1],
+                      start + b'END LIST UPS extra\n', start + b'END LIST UPS\r\n',
+                      start + b'UPS wrong "unterminated\n' + end,
+                      start + b'UPS wrong "escapes its closing quote\\"\n' + end,
+                      start + b'UPS wrong "unknown \\x escape"\n' + end,
+                      start + b'UPS wrong "with" "extra"\n' + end,
+                      start + b'UPS wrong not-quoted\n' + end,
+                      start + b'UPS wrong "control\x00character"\n' + end,
+                      start + b'\n' + end):
+            with self.subTest(reply=reply):
+                result, _ = self.query(reply)
+                self.assertEqual(result, 'NUT discovery unavailable')
+
+    def test_bounds_line_length_and_count_including_filtered_rows(self):
+        start, end = b'BEGIN LIST UPS\n', b'END LIST UPS\n'
+        prefix, suffix = b'UPS valid "', b'"\n'
+        row = prefix + b'x' * (2048 - len(prefix) - len(suffix)) + suffix
+        result, _ = self.query(start + row + end)
+        self.assertEqual(result, ['valid'])
+        result, _ = self.query(start + row[:-2] + b'x' + suffix + end)
+        self.assertEqual(result, 'NUT discovery unavailable')
+
+        # Limits count all advertised rows, not just the display-safe ones.
+        filtered = b'UPS <ignored> ""\n'
+        result, _ = self.query(start + filtered * 128 + end)
+        self.assertEqual(result, [])
+        result, _ = self.query(start + filtered * 129 + end)
+        self.assertEqual(result, 'NUT discovery unavailable')
+
+    def test_total_deadline_covers_dribbled_reply(self):
+        with mock.patch.object(self.monitor, 'NUT_TIMEOUT', 0.8):
+            result, elapsed = self.query(b'BEGIN LIST UPS\n', b'UPS good "Correct row"\n',
+                                         b'END LIST UPS\n', delay=0.35)
+        self.assertEqual(result, 'NUT discovery unavailable')
+        self.assertLess(elapsed, 1.0)
+
+    def test_total_deadline_includes_stalled_dns(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            marker = pathlib.Path(temporary) / 'entered-resolver'
+            script = marker.with_name('monitor.py')
+            script.write_text(TEMPLATE.read_text().replace('import socket\n', 'import socket\n'
+                              'def stalled(*args):\n'
+                              f'    with open({str(marker)!r}, "w"):\n'
+                              '        pass\n'
+                              '    import time\n'
+                              '    time.sleep(10)\n'
+                              'socket.getaddrinfo = stalled\n'))
+            self.monitor.__file__ = str(script)
+            started = time.monotonic()
+            with mock.patch.object(self.monitor, 'NUT_TIMEOUT', 0.6), self.assertRaisesRegex(
+                    ValueError, 'NUT discovery unavailable'):
+                self.monitor.discover_ups('127.0.0.1', 3493)
             self.assertTrue(marker.is_file())
             self.assertLess(time.monotonic() - started, 2)
 

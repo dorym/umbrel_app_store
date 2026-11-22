@@ -1,0 +1,118 @@
+#!/bin/sh
+# Run manually on the Umbrel host, before removing the app from Umbrel.
+# Review this staged script before running as root. Verification below checks
+# local file ownership/content, not the authenticity of the app package itself.
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+hooks=/home/umbrel/umbrel/custom-hooks
+managed="${hooks:?}/leoparm-nut"
+receipt="${managed:?}/install.sha256"
+unit=leoparm-nut-monitor.service
+runtime="/run/systemd/system/${unit:?}"
+
+if [ "$(id -u)" != 0 ] || [ ! -d /run/systemd/system ]; then
+    printf '%s\n' 'Run on the Umbrel host before removing the app:' \
+        'cd /home/umbrel/umbrel/app-data/leoparm-nut/payload && sudo /bin/sh ./uninstall.sh' >&2
+    exit 1
+fi
+
+exists() { [ -e "$1" ] || [ -L "$1" ]; }
+if [ -L "${hooks:?}" ] || [ -L "${managed:?}" ] ||
+    { exists "${managed:?}" && [ "$(stat -c '%u:%a' -- "${managed:?}")" != '0:700' ]; }; then
+    printf '%s\n' 'Refusing symlinked custom-hooks or a leoparm-nut directory that is not private to root.' >&2
+    exit 1
+fi
+if [ -d "${managed:?}" ]; then
+    # The reserved regular approval marker is removed regardless of its content.
+    if exists "${managed:?}/armed"; then
+        if [ -L "${managed:?}/armed" ] || [ ! -f "${managed:?}/armed" ]; then
+            printf 'Refusing to remove a non-regular approval marker: %s/armed\n' "${managed:?}" >&2
+            exit 1
+        fi
+        rm -- "${managed:?}/armed"
+    fi
+fi
+
+receipt_ok=0
+if [ ! -L "${receipt:?}" ] && [ -f "${receipt:?}" ] &&
+    [ "$(stat -c '%u:%a' -- "${receipt:?}")" = '0:600' ]; then
+    receipt_ok=1
+fi
+
+is_managed() {
+    [ ! -L "$1" ] && [ -f "$1" ] || return 1
+    sum=$(sha256sum < "$1") || return 1
+    digest=${sum%% *}
+    # Published v0.1.0 installed these exact files without a receipt.
+    case "$2:${digest:?}" in
+        pre-start:9cda8863777428bed920f95521616ee219dbfd6d90fb244664fd5176c117e4e2 | \
+        monitor.py:fabd31d3337d999a5ad70ba5780f7a3956e3895f483d78711ad0e786a7ba140e | \
+        leoparm-nut-monitor.service:738828a9a74e370b60c6b273d2f21e0f77f3f7b370b4fe3ca78c762fec48095a)
+            return 0 ;;
+    esac
+    [ "${receipt_ok:?}" = 1 ] && grep -Fqx -- "${digest:?}  $2" "${receipt:?}"
+}
+
+# Never leave a shared boot hook pointing to a helper we delete. This also
+# conservatively catches guarded/manual references, which the owner can remove.
+if [ -f "${hooks:?}/pre-start" ] && ! is_managed "${hooks:?}/pre-start" pre-start; then
+    reference=0
+    grep -Fq -- leoparm-nut-start "${hooks:?}/pre-start" || reference=$?
+    if [ "${reference:?}" != 1 ]; then
+        printf '%s\n' 'The monitor is disarmed. Review your existing pre-start hook and remove its leoparm-nut-start reference, then rerun uninstall.sh. The helper and hook were left in place.' >&2
+        exit 1
+    fi
+fi
+
+if exists "${runtime:?}" && ! is_managed "${runtime:?}" "${unit:?}"; then
+    printf 'Unverified runtime unit left untouched; inspect it before continuing: %s\n' "${runtime:?}" >&2
+    exit 1
+fi
+load=$(/usr/bin/systemctl show --property=LoadState --value "${unit:?}") || [ "${load:-}" = not-found ]
+if [ "${load:?}" != not-found ]; then
+    fragment=$(/usr/bin/systemctl show --property=FragmentPath --value "${unit:?}")
+    if [ "${fragment:-}" != "${runtime:?}" ] || ! is_managed "${runtime:?}" "${unit:?}"; then
+        printf 'Refusing to stop a service without a verified NUT runtime unit: %s\n' "${unit:?}" >&2
+        exit 1
+    fi
+    dropins=$(/usr/bin/systemctl show --property=DropInPaths --value "${unit:?}")
+    if [ -n "${dropins-}" ]; then
+        printf 'The monitor is disarmed. Review local systemd drop-ins for %s before stopping or removing it.\n' "${unit:?}" >&2
+        exit 1
+    fi
+    /usr/bin/systemctl stop "${unit:?}"
+fi
+rm -f -- "${runtime:?}"
+/usr/bin/systemctl daemon-reload
+
+remaining=0
+remove_managed() {
+    if exists "$1"; then
+        if is_managed "$1" "$2"; then
+            rm -- "$1"
+        else
+            printf 'Preserved unverified or modified host file: %s\n' "$1" >&2
+            remaining=1
+        fi
+    fi
+}
+remove_managed "${hooks:?}/leoparm-nut-start" pre-start
+remove_managed "${managed:?}/monitor.py" monitor.py
+remove_managed "${managed:?}/${unit:?}" "${unit:?}"
+if is_managed "${hooks:?}/pre-start" pre-start; then
+    rm -- "${hooks:?}/pre-start"
+elif exists "${hooks:?}/pre-start"; then
+    printf '%s\n' 'Kept your existing pre-start hook.'
+fi
+
+if [ "${remaining:?}" = 0 ] && [ "${receipt_ok:?}" = 1 ]; then
+    rm -- "${receipt:?}"
+fi
+if [ -d "${managed:?}" ] && ! rmdir -- "${managed:?}" 2>/dev/null; then
+    printf 'Kept the NUT host directory with unremoved files: %s\n' "${managed:?}" >&2
+fi
+if [ "${remaining:?}" != 0 ]; then
+    exit 1
+fi
+printf '%s\n' 'NUT host monitor removed. Run this cleanup before removing UPS Monitor in Umbrel; app settings were not changed.'

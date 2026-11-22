@@ -42,9 +42,7 @@ class DashboardHTTPTest(unittest.TestCase):
         root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         self.data = root / 'data'
         self.data.mkdir()
-        self.package = root / 'package'
-        self.package.mkdir()
-        self.server = self.dashboard.make_server('127.0.0.1', 0, self.data, self.package,
+        self.server = self.dashboard.make_server('127.0.0.1', 0, self.data,
                                                  password=DASHBOARD_PASSWORD)
         stack.callback(self.server.server_close)
         worker = threading.Thread(target=self.server.serve_forever, kwargs={'poll_interval': 0.01})
@@ -81,7 +79,6 @@ class DashboardHTTPTest(unittest.TestCase):
         self.assertEqual(status, 401)
         self.assertIn('Basic', headers['WWW-Authenticate'])
         self.assertNotIn('csrf', body)
-        self.assertEqual(self.request('GET', '/downloads/install.sh', authenticate=False)[0], 401)
         self.assertEqual(self.request('POST', '/settings', authenticate=False)[0], 401)
         self.assertEqual(self.request(headers={'Authorization': 'Basic invalid'})[0], 401)
         self.assertFalse((self.data / 'config.json').exists())
@@ -98,6 +95,114 @@ class DashboardHTTPTest(unittest.TestCase):
     def submit(self, form, headers=None):
         return self.request('POST', '/settings', urlencode(form),
                             {'Content-Type': 'application/x-www-form-urlencoded', **(headers or {})})
+
+    def discover(self, form, *, authenticate=True):
+        return self.request('POST', '/discover', urlencode(form, doseq=True),
+                            {'Content-Type': 'application/x-www-form-urlencoded'},
+                            authenticate=authenticate)
+
+    def test_discover_autofills_one_name_without_saving_pending_settings(self):
+        commands = []
+
+        class NutFixture(socketserver.StreamRequestHandler):
+            def handle(self):
+                self.request.settimeout(1)
+                commands.append(self.rfile.readline())
+                if commands[-1] == b'LIST UPS\n':
+                    self.wfile.write(b'BEGIN LIST UPS\nUPS rack "Local rack"\nEND LIST UPS\n')
+
+        with socketserver.TCPServer(('127.0.0.1', 0), NutFixture) as nut:
+            nut.timeout = 2
+            port = str(nut.server_address[1])
+            form = self.form(host='127.0.0.1', port=port, ups='', threshold='31')
+            worker = threading.Thread(target=nut.handle_request)
+            worker.start()
+            try:
+                status, _, page = self.discover(form)
+            finally:
+                worker.join(3)
+        self.assertEqual(status, 200)
+        self.assertEqual(commands, [b'LIST UPS\n'])
+        self.assertIn('formaction="/discover" formnovalidate', page)
+        self.assertIn('Find UPS names', page)
+        for name, value in {'host': '127.0.0.1', 'port': port, 'ups': 'rack',
+                            'threshold': '31', 'revision': '0'}.items():
+            self.assertIn(f'name="{name}" value="{value}"', page)
+        self.assertIn('name="enabled" value="1" checked', page)
+        self.assertIn('Automatic shutdown setting: <strong>Paused</strong>', page)
+        self.assertFalse((self.data / 'config.json').exists())
+
+    def test_discover_offers_multiple_escaped_names_and_keeps_manual_entry(self):
+        form = self.form(ups='manual\"<ups>', threshold='')
+        del form['enabled']
+        with patch.object(self.monitor, 'discover_ups', return_value=['rack-a', 'rack\"<b>']):
+            status, _, page = self.discover(form)
+        self.assertEqual(status, 200)
+        self.assertIn('name="ups" value="manual&quot;&lt;ups&gt;"', page)
+        self.assertIn('list="ups-names"', page)
+        self.assertIn('<datalist id="ups-names">', page)
+        self.assertIn('<option value="rack-a">', page)
+        self.assertIn('<option value="rack&quot;&lt;b&gt;">', page)
+        self.assertNotIn('rack\"<b>', page)
+        self.assertNotIn('name="enabled" value="1" checked', page)
+        self.assertIn('name="threshold" value=""', page)
+
+    def test_discover_empty_result_suggests_manual_entry(self):
+        with patch.object(self.monitor, 'discover_ups', return_value=[]):
+            status, _, page = self.discover(self.form(ups='manual'))
+        self.assertEqual(status, 200)
+        self.assertIn('No UPS names found', page)
+        self.assertIn('enter a UPS name manually', page)
+        self.assertIn('name="ups" value="manual"', page)
+
+    def test_discover_requires_authentication_and_csrf_before_lookup(self):
+        form = self.form()
+        with patch.object(self.monitor, 'discover_ups') as lookup:
+            self.assertEqual(self.request('GET', '/discover')[0], 404)
+            self.assertEqual(self.discover(form, authenticate=False)[0], 401)
+            self.assertEqual(self.discover(dict(form, csrf='invalid'))[0], 403)
+            del form['csrf']
+            self.assertEqual(self.discover(form)[0], 403)
+        lookup.assert_not_called()
+
+    def test_discover_requires_explicit_host_and_valid_port(self):
+        with patch.object(self.monitor, 'discover_ups') as lookup:
+            self.assertEqual(self.discover(self.form(host=' '))[0], 400)
+            self.assertEqual(self.discover(self.form(port=''))[0], 400)
+            self.assertEqual(self.discover(self.form(port='65536'))[0], 400)
+            self.assertEqual(self.discover(self.form(host=['one.lan', 'two.lan']))[0], 400)
+        lookup.assert_not_called()
+
+    def test_discovery_failure_hides_network_details_and_preserves_draft(self):
+        form = self.form(host='ups\"<tag>', ups='manual', threshold='31')
+        with patch.object(self.monitor, 'discover_ups', side_effect=ValueError('private error')):
+            status, _, page = self.discover(form)
+        self.assertEqual(status, 400)
+        self.assertIn('Check host connectivity or enter a UPS name manually', page)
+        self.assertNotIn('private error', page)
+        self.assertIn('name="host" value="ups&quot;&lt;tag&gt;"', page)
+        self.assertIn('name="ups" value="manual"', page)
+        self.assertIn('name="threshold" value="31"', page)
+
+    def test_discovery_does_not_refresh_revision_if_settings_change_during_lookup(self):
+        self.assertEqual(self.submit(self.form())[0], 303)
+        draft = self.form(ups='')
+        pause = self.form()
+        del pause['enabled']
+
+        def pause_during_discovery(host, port):
+            self.assertEqual(self.submit(pause)[0], 303)
+            return ['rack']
+
+        with patch.object(self.monitor, 'discover_ups', side_effect=pause_during_discovery):
+            status, _, page = self.discover(draft)
+        self.assertEqual(status, 409)
+        self.assertIn('Settings changed since this page loaded', page)
+        revision = re.search(r'name="revision" value="([0-9]+)"', page)
+        assert revision is not None
+        self.assertEqual(revision[1], draft['revision'])
+        self.assertEqual(self.submit(dict(draft, revision=revision[1], ups='rack'))[0], 409)
+        self.assertFalse(self.stored()['enabled'])
 
     def stored(self):
         return json.loads((self.data / 'config.json').read_text())
@@ -234,31 +339,22 @@ class DashboardHTTPTest(unittest.TestCase):
         self.assertIn('Paused', page)
         self.assertNotIn('<script>bad</script>', page)
 
-    def test_host_setup_lists_immutable_downloads_and_host_instructions(self):
+    def test_host_setup_uses_local_payload_in_umbrel_host_terminal(self):
         page = self.request()[2]
         self.assertIn('host terminal', page)
+        self.assertIn('cd /home/umbrel/umbrel/app-data/leoparm-nut/payload', page)
         self.assertIn('sudo /bin/sh ./install.sh', page)
+        self.assertIn('sudo /bin/sh ./uninstall.sh', page)
+        self.assertIn('before uninstalling the app', page)
         self.assertIn('/home/umbrel/umbrel/app-data/leoparm-nut/data', page)
         self.assertIn('https://github.com/dorym/umbrel_app_store/blob/main/docs/nut.md', page)
+        self.assertNotIn('/downloads/', page)
+
+    def test_legacy_download_routes_are_not_served(self):
         for name in ('monitor.py', 'install.sh', 'pre-start', 'leoparm-nut-monitor.service'):
             with self.subTest(name=name):
-                payload = f'Packaged {name}\n'
-                (self.package / name).write_text(payload)
-                (self.data / name).write_text(f'Untrusted {name}\n')
+                (self.data / name).write_text('untrusted')
                 path = '/downloads/' + name
-                self.assertIn(f'href="{path}"', page)
-                status, headers, body = self.request('GET', path)
-                self.assertEqual(status, 200)
-                self.assertEqual(headers['Content-Disposition'], f'attachment; filename="{name}"')
-                self.assertEqual(headers['X-Content-Type-Options'], 'nosniff')
-                self.assertEqual(body, payload)
-
-    def test_downloads_never_serve_other_paths_or_shared_data(self):
-        (self.data / 'install.sh').write_text('untrusted')
-        (self.package / 'install.sh').symlink_to(self.data / 'install.sh')
-        (self.package / 'config.json').write_text('not a download')
-        for path in ('/downloads/install.sh', '/downloads/config.json', '/downloads/../install.sh',
-                     '/downloads/%2e%2e/install.sh', '/settings', '/monitor.py'):
-            with self.subTest(path=path):
                 self.assertEqual(self.request('GET', path)[0], 404)
-        self.assertEqual(self.request('POST', '/downloads/monitor.py', '')[0], 404)
+                self.assertEqual(self.request('HEAD', path)[0], 404)
+                self.assertEqual(self.request('POST', path, '')[0], 404)
