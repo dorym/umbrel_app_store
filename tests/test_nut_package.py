@@ -126,8 +126,14 @@ class NutPackageTest(unittest.TestCase):
         self.assertIn(f'if [ -x {self.hooks}/leoparm-nut-start ]', result.stdout)
         self.assertEqual(existing.read_text(), '#!/bin/sh\necho keep me\n')
         self.assertTrue((self.managed / 'monitor.py').is_file())
-        self.assertFalse((self.managed / 'armed').exists())
+        grant = self.managed / 'armed'
+        first = grant.read_text()
+        self.assertRegex(first, r'\A[a-f0-9]{32}\n\Z')
+        self.assertEqual(grant.stat().st_mode & 0o777, 0o600)
         self.assertTrue((self.hooks / 'leoparm-nut-start').is_file())
+        self.run_host_script('install.sh')
+        self.assertRegex(grant.read_text(), r'\A[a-f0-9]{32}\n\Z')
+        self.assertNotEqual(grant.read_text(), first)
 
     def setUp(self):
         directory = tempfile.TemporaryDirectory()

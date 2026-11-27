@@ -1,4 +1,5 @@
 import errno
+import hashlib
 import importlib.machinery
 import importlib.util
 import json
@@ -12,6 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 
@@ -28,9 +30,51 @@ def load_monitor():
 
 
 BASE = dict(host='ups.local', ups='my-ups', port=3493, threshold=20, enabled=True)
+INSTALL_ID = '0123456789abcdef' * 2
+OTHER_ID = 'fedcba9876543210' * 2
+
+
+def stat_with_owner(info, uid):
+    fields = {key: getattr(info, key) for key in dir(info) if key.startswith('st_')}
+    return SimpleNamespace(**dict(fields, st_uid=uid))
+
+
+def simulate_root(test):
+    """Exercise real marker I/O in temporary paths, faking only root ownership."""
+    fstat = os.fstat
+
+    for patcher in (mock.patch.object(os, 'geteuid', return_value=0),
+                    mock.patch.object(os, 'fstat', side_effect=lambda fd: stat_with_owner(fstat(fd), 0))):
+        patcher.start()
+        test.addCleanup(patcher.stop)
 
 
 class ConfigTests(unittest.TestCase):
+    def test_fingerprint_hashes_all_validated_fields_in_canonical_order(self):
+        monitor = load_monitor()
+        cfg = monitor.config(dict(BASE, web_arm=INSTALL_ID))
+        canonical = (b'{"enabled":true,"host":"ups.local","port":3493,"revision":0,'
+                     b'"threshold":20,"ups":"my-ups","web_arm":"' + INSTALL_ID.encode() + b'"}')
+        expected = hashlib.sha256(canonical).hexdigest()
+        fingerprint = monitor.config_fingerprint
+        self.assertEqual(fingerprint(cfg), expected)
+        reordered = monitor.config(dict(reversed(list(cfg.items()))))
+        self.assertEqual(fingerprint(reordered), expected)
+        for key, value in dict(enabled=False, host='other.local', port=3494, revision=1,
+                               threshold=21, ups='backup', web_arm=OTHER_ID).items():
+            with self.subTest(key=key):
+                self.assertNotEqual(fingerprint(monitor.config(dict(cfg, **{key: value}))), expected)
+        self.assertNotEqual(fingerprint(monitor.config(BASE)), expected)
+
+    def test_preserves_only_valid_web_arm_ids(self):
+        monitor = load_monitor()
+        self.assertEqual(monitor.config(dict(BASE, web_arm=INSTALL_ID)),
+                         dict(BASE, revision=0, web_arm=INSTALL_ID))
+        for value in (None, False, 12, [], '', INSTALL_ID[:-1], INSTALL_ID + '0',
+                      INSTALL_ID.upper(), INSTALL_ID + '\n', 'z' * 32):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                monitor.config(dict(BASE, web_arm=value))
+
     def test_canonical_config_defaults_only_revision(self):
         if not TEMPLATE.is_file():
             self.fail('monitor template is not implemented')
@@ -89,6 +133,43 @@ class JsonTests(unittest.TestCase):
             path.write_bytes(invalid)
             with self.assertRaises(ValueError):
                 self.monitor.read_json(self.data, path.name)
+
+    def test_disarm_syncs_replacement_then_parent_directory(self):
+        self.monitor.write_json(self.data, 'config.json', dict(BASE, web_arm=INSTALL_ID))
+        disarmed = dict(BASE, revision=1)
+        sync = os.fsync
+        synced = []
+
+        def observe_sync(fd):
+            info = os.fstat(fd)
+            current = self.monitor.read_json(self.data, 'config.json')
+            if stat.S_ISDIR(info.st_mode):
+                self.assertTrue(os.path.samestat(info, self.data.stat()))
+                synced.append(('directory', current))
+            else:
+                synced.append(('file', current))
+            sync(fd)
+
+        with mock.patch.object(os, 'fsync', side_effect=observe_sync):
+            self.monitor.write_json(self.data, 'config.json', disarmed)
+            self.assertEqual(synced, [('file', dict(BASE, web_arm=INSTALL_ID)),
+                                      ('directory', disarmed)])
+            synced.clear()
+            self.monitor.write_json(self.data, 'status.json', {'state': 'paused'})
+            self.assertEqual(synced, [('file', disarmed)])
+
+    def test_config_directory_sync_failure_is_not_acknowledged(self):
+        sync = os.fsync
+
+        def fail_directory_sync(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError(errno.EIO, 'directory sync failed')
+            sync(fd)
+
+        with mock.patch.object(os, 'fsync', side_effect=fail_directory_sync):
+            with self.assertRaisesRegex(OSError, 'directory sync failed'):
+                self.monitor.write_json(self.data, 'config.json', BASE)
+        self.assertEqual(os.listdir(self.data), ['config.json'])
 
     def test_replace_does_not_follow_destination_symlink(self):
         protected = self.parent / 'protected'
@@ -353,7 +434,8 @@ class CliTests(unittest.TestCase):
                 finally:
                     proc.terminate()
                     proc.communicate(timeout=5)
-        self.assertEqual((status['state'], status['armed'], status['revision']), ('paused', False, 12))
+        self.assertEqual((status['state'], status['armed'], status['revision'], status['web_arm_id']),
+                         ('paused', False, 12, None))
 
 
 class MonitorTests(unittest.TestCase):
@@ -363,7 +445,8 @@ class MonitorTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.data = pathlib.Path(temporary.name) / 'data'
         self.data.mkdir()
-        self.arm = None
+        self.marker = self.data.with_name('armed')
+        simulate_root(self)
         self.now = 0
         self.probes = 0
         self.shutdowns = []
@@ -372,12 +455,20 @@ class MonitorTests(unittest.TestCase):
         self.monitor = self.new_monitor()
 
     def new_monitor(self):
-        return self.mod.Monitor(self.data, '/not-used/armed', poll=self.poll,
-                                arm=lambda _, cfg: self.arm if cfg else None, poweroff=self.poweroff,
+        return self.mod.Monitor(self.data, self.marker, poll=self.poll, poweroff=self.poweroff,
                                 clock=lambda: self.now)
 
     def save(self, **changes):
         self.mod.write_json(self.data, 'config.json', dict(BASE, **changes))
+
+    def install(self, install_id=INSTALL_ID):
+        pending = self.marker.with_name('.pending')
+        pending.write_text(install_id + '\n')
+        pending.replace(self.marker)
+
+    def approve(self):
+        self.install()
+        self.save(web_arm=INSTALL_ID, revision=1)
 
     def poll(self, _):
         self.probes += 1
@@ -405,12 +496,35 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(report['ups_status'], 'OB LB')
         self.assertAlmostEqual(report['timestamp'], time.time(), delta=5)
         self.assertFalse(report['armed'])
+        self.assertIsNone(report['web_arm_id'])
         self.assertEqual(self.shutdowns, [])
         self.assertEqual(self.probes, 4)
 
+    def test_report_fingerprint_changes_when_recreated_config_reuses_revision(self):
+        before = self.tick()
+        path = self.data / 'config.json'
+        path.unlink()
+        missing = self.tick()
+        path.write_text('{"invalid":true}')
+        invalid = self.tick()
+        self.save(host='replacement.local')
+        after = self.tick()
+
+        fingerprint = self.mod.config_fingerprint
+        self.assertEqual((before['revision'], after['revision']), (0, 0))
+        self.assertEqual(before.get('config_fingerprint'), fingerprint(self.mod.config(BASE)))
+        self.assertEqual(after['config_fingerprint'],
+                         fingerprint(self.mod.config(dict(BASE, host='replacement.local'))))
+        self.assertNotEqual(before['config_fingerprint'], after['config_fingerprint'])
+        self.assertEqual(missing['state'], 'unconfigured')
+        self.assertEqual(invalid['state'], 'invalid-config')
+        for report in (missing, invalid):
+            self.assertIsNone(report['config_fingerprint'])
+
     def test_arming_resets_streak_then_requires_fresh_guard(self):
+        self.install()
         self.streak(1, 2)
-        self.arm = object()
+        self.save(web_arm=INSTALL_ID, revision=1)
         self.streak(1, 2)
         self.assertEqual(self.shutdowns, [])
         self.assertEqual(self.tick()['state'], 'shutdown-requested')
@@ -420,7 +534,7 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(self.shutdowns, ['shutdown-requested'])
 
     def test_fresh_guard_denies_recovered_online_or_changed_config(self):
-        self.arm = object()
+        self.approve()
         self.streak(1, 2)
         sequence = iter([(10, 'OB'), (10, 'OL')])
         self.sample = lambda: next(sequence)
@@ -433,30 +547,138 @@ class MonitorTests(unittest.TestCase):
 
         def changed_config():
             if self.probes == 8:
-                self.save(revision=9)
+                self.save(revision=9, threshold=30)
             return 10, 'OB'
 
         self.sample = changed_config
-        self.assertEqual(self.tick()['low_samples'], 0)
+        report = self.tick()
+        self.assertEqual((report['state'], report['revision'], report['low_samples']),
+                         ('settings-changed', 9, 0))
+        self.assertFalse(report['armed'])
         self.assertEqual(self.shutdowns, [])
 
     def test_arm_revoked_during_guard_cancels_poweroff(self):
-        self.arm = object()
+        self.approve()
         self.streak(1, 2)
 
         def revoke_arm():
             if self.probes == 4:
-                self.arm = None
+                self.marker.unlink()
             return 10, 'OB'
 
         self.sample = revoke_arm
         report = self.tick()
         self.assertFalse(report['armed'])
+        self.assertIsNone(report['web_arm_id'])
         self.assertEqual(report['low_samples'], 0)
         self.assertEqual(self.shutdowns, [])
 
+    def test_disarm_during_shutdown_status_publication_cancels_poweroff(self):
+        self.approve()
+        self.streak(1, 2)
+        publish = self.monitor.publish
+
+        def disarm_after_publication(fd, cfg, marker, state, *args):
+            publish(fd, cfg, marker, state, *args)
+            if state == 'shutdown-requested':
+                self.save(revision=2)
+
+        with mock.patch.object(self.monitor, 'publish', disarm_after_publication):
+            report = self.tick()
+        self.assertEqual((report['state'], report['revision'], report['low_samples']),
+                         ('settings-changed', 2, 0))
+        self.assertFalse(report['armed'])
+        self.assertEqual(report['web_arm_id'], INSTALL_ID)
+        self.assertEqual(self.shutdowns, [])
+
+    def test_legacy_policy_line_is_never_authorization(self):
+        self.marker.write_bytes(b'ups.local my-ups 3493 20\n')
+        self.streak(1, 2)
+        report = self.tick()
+        self.assertEqual(report['state'], 'dry-run')
+        self.assertFalse(report['armed'])
+        self.assertIsNone(report['web_arm_id'])
+        self.assertEqual(self.shutdowns, [])
+
+    def test_approval_without_host_marker_is_dry_run(self):
+        self.save(web_arm=INSTALL_ID)
+        self.streak(1, 2)
+        report = self.tick()
+        self.assertEqual((report['state'], report['armed'], report['web_arm_id']),
+                         ('dry-run', False, None))
+        self.assertEqual(self.shutdowns, [])
+
+    def test_install_generation_requires_matching_approval_and_revokes_after_reinstall(self):
+        self.install()
+        self.streak(1, 2)
+        report = self.tick()
+        self.assertEqual((report['state'], report['armed'], report['web_arm_id']),
+                         ('dry-run', False, INSTALL_ID))
+        self.save(web_arm=OTHER_ID, revision=1)
+        self.streak(1, 2)
+        self.assertEqual(self.tick()['state'], 'dry-run')
+        self.save(web_arm=INSTALL_ID, revision=2)
+        self.assertTrue(self.tick()['armed'])
+        self.install(OTHER_ID)
+        report = self.tick()
+        self.assertEqual((report['armed'], report['web_arm_id'], report['low_samples']),
+                         (False, OTHER_ID, 1))
+        self.streak(2, 3)
+        self.assertEqual(self.tick()['state'], 'dry-run')
+        self.assertEqual(self.shutdowns, [])
+
+    def test_replacement_with_same_id_during_guard_resets_streak(self):
+        self.approve()
+        self.streak(1, 2)
+
+        def replace_marker():
+            if self.probes == 4:
+                self.install()
+            return 10, 'OB'
+
+        self.sample = replace_marker
+        report = self.tick()
+        self.assertTrue(report['armed'])
+        self.assertEqual(report['web_arm_id'], INSTALL_ID)
+        self.assertEqual(report['low_samples'], 0)
+        self.assertEqual(self.shutdowns, [])
+
+    def test_guard_compares_full_config_even_if_revision_is_unchanged(self):
+        self.approve()
+        self.streak(1, 2)
+
+        def change_threshold():
+            if self.probes == 4:
+                self.save(web_arm=INSTALL_ID, revision=1, threshold=5)
+            return 10, 'OB'
+
+        self.sample = change_threshold
+        report = self.tick()
+        self.assertEqual((report['state'], report['revision'], report['low_samples']),
+                         ('settings-changed', 1, 0))
+        updated_cfg = self.mod.config(dict(BASE, web_arm=INSTALL_ID, revision=1, threshold=5))
+        self.assertEqual(report.get('config_fingerprint'), self.mod.config_fingerprint(updated_cfg))
+        self.assertEqual(self.shutdowns, [])
+
+    def test_delegation_reported_before_configuration_and_when_paused_or_disconnected(self):
+        self.install()
+        self.save(enabled=False, web_arm=INSTALL_ID, revision=2)
+        report = self.tick()
+        self.assertEqual((report['state'], report['armed'], report['web_arm_id']),
+                         ('paused', False, INSTALL_ID))
+        self.assertEqual(self.probes, 0)
+        (self.data / 'config.json').unlink()
+        report = self.tick()
+        self.assertEqual((report['state'], report['armed'], report['web_arm_id']),
+                         ('unconfigured', False, INSTALL_ID))
+        self.save()
+        self.sample = (-1, 'OB')
+        report = self.tick()
+        self.assertEqual((report['state'], report['armed'], report['web_arm_id']),
+                         ('disconnected', False, INSTALL_ID))
+
     def test_fresh_guard_expires_from_start_of_charge_query(self):
-        self.arm = object()
+        self.approve()
         self.streak(1, 2)
 
         def slow_guard():
@@ -511,7 +733,7 @@ class MonitorTests(unittest.TestCase):
         self.streak(0)
 
     def test_cannot_shutdown_without_writable_status_and_readable_config(self):
-        self.arm = object()
+        self.approve()
         self.streak(1, 2)
         # A directory at the publication target makes atomic replacement fail, even as root.
         (self.data / 'status.json').unlink()
@@ -537,57 +759,62 @@ class MonitorTests(unittest.TestCase):
 
 
 class ArmTests(unittest.TestCase):
-    def test_marker_policy_matches_only_the_reviewed_endpoint_and_threshold(self):
+    def test_only_protected_root_owned_regular_marker_grants_delegation(self):
         monitor = load_monitor()
-        approved = b'ups.lan main 3493 20\n'
-        cfg = dict(BASE, host='ups.lan', ups='main', port=3493, threshold=20)
-        self.assertEqual(monitor.policy_bytes(cfg), approved)
-        self.assertEqual(monitor.policy_bytes(dict(cfg, enabled=False, revision=8)), approved)
-        for change in (dict(host='other.lan'), dict(ups='other'), dict(port=3494), dict(threshold=50)):
-            self.assertNotEqual(monitor.policy_bytes(dict(cfg, **change)), approved)
-
-    def test_root_approval_reads_marker_contents_before_arming(self):
-        monitor = load_monitor()
-        real_fstat = os.fstat
-
-        def root_owner(fd):
-            info = list(real_fstat(fd))
-            info[4] = 0
-            return os.stat_result(info)
-
-        with tempfile.TemporaryDirectory() as directory:
-            marker = pathlib.Path(directory) / 'armed'
-            marker.touch(mode=0o600)
-            with mock.patch.object(os, 'geteuid', return_value=0), mock.patch.object(os, 'fstat', root_owner):
-                self.assertIsNone(monitor.arm_marker(marker, BASE))
-                marker.write_bytes(monitor.policy_bytes(BASE))
-                self.assertIsNotNone(monitor.arm_marker(marker, BASE))
-                for change in (dict(host='other.lan'), dict(ups='other'), dict(port=3494), dict(threshold=50)):
-                    self.assertIsNone(monitor.arm_marker(marker, dict(BASE, **change)))
-
-    def test_only_protected_root_owned_regular_marker_arms(self):
-        monitor = load_monitor()
+        simulate_root(self)
         with tempfile.TemporaryDirectory() as parent:
             directory = pathlib.Path(parent) / 'host'
             directory.mkdir(mode=0o700)
             marker = directory / 'armed'
-            self.assertIsNone(monitor.arm_marker(marker, BASE))
+            read = monitor.web_arm_id
+            self.assertIsNone(read(marker))
             os.mkfifo(marker)
-            self.assertIsNone(monitor.arm_marker(marker, BASE))
+            self.assertIsNone(read(marker))
             marker.unlink()
             marker.symlink_to('/dev/null')
-            self.assertIsNone(monitor.arm_marker(marker, BASE))
+            self.assertIsNone(read(marker))
             marker.unlink()
             marker.touch(mode=0o600)
-            self.assertIsNone(monitor.arm_marker(marker, BASE))
-            marker.write_bytes(monitor.policy_bytes(BASE))
-            if os.getuid() == 0:
-                self.assertIsNotNone(monitor.arm_marker(marker, BASE))
-                self.assertIsNone(monitor.arm_marker(marker, dict(BASE, threshold=99)))
-            else:
-                self.assertIsNone(monitor.arm_marker(marker, BASE))
+            self.assertIsNone(read(marker))
+            marker.write_text(INSTALL_ID + '\n')
+            self.assertEqual(read(marker), INSTALL_ID)
+            with mock.patch.object(os, 'geteuid', return_value=1):
+                self.assertIsNone(read(marker))
+            alias = directory / 'alias'
+            os.link(marker, alias)
+            self.assertIsNone(read(marker))
+            alias.unlink()
             marker.chmod(0o666)
-            self.assertIsNone(monitor.arm_marker(marker, BASE))
+            self.assertIsNone(read(marker))
             marker.chmod(0o600)
             directory.chmod(0o777)
-            self.assertIsNone(monitor.arm_marker(marker, BASE))
+            self.assertIsNone(read(marker))
+
+    def test_old_or_malformed_marker_does_not_grant_delegation(self):
+        monitor = load_monitor()
+        simulate_root(self)
+        with tempfile.TemporaryDirectory() as directory:
+            marker = pathlib.Path(directory) / 'armed'
+            for raw in (b'', b'ups.local my-ups 3493 20\n', INSTALL_ID.encode(),
+                        (INSTALL_ID.upper() + '\n').encode(), (INSTALL_ID + '\r\n').encode(),
+                        (INSTALL_ID + '\n\n').encode(), b'\xff' * 32 + b'\n'):
+                with self.subTest(raw=raw):
+                    marker.write_bytes(raw)
+                    self.assertIsNone(monitor.web_arm_id(marker))
+
+    def test_marker_and_parent_must_both_belong_to_root(self):
+        monitor = load_monitor()
+        simulate_root(self)
+        root_fstat = os.fstat
+        with tempfile.TemporaryDirectory() as directory:
+            marker = pathlib.Path(directory) / 'armed'
+            marker.write_text(INSTALL_ID + '\n')
+            for unowned in (marker, marker.parent):
+                inode = unowned.stat().st_ino
+
+                def fstat(fd, inode=inode):
+                    info = root_fstat(fd)
+                    return stat_with_owner(info, 1000) if info.st_ino == inode else info
+
+                with self.subTest(path=unowned), mock.patch.object(os, 'fstat', side_effect=fstat):
+                    self.assertIsNone(monitor.web_arm_id(marker))

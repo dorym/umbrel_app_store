@@ -1,6 +1,7 @@
 """Host-side Network UPS Tools monitor (Python 3.9+)."""
 
 import argparse
+import hashlib
 import ipaddress
 import json
 import math
@@ -18,6 +19,7 @@ from contextlib import contextmanager
 _CONFIG_FIELDS = {'host', 'ups', 'port', 'threshold', 'enabled'}
 _HOST_LABEL = re.compile(r'[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?')
 _UPS_NAME = re.compile(r'[A-Za-z0-9_.-]{1,128}')
+_INSTALL_ID = re.compile(r'[0-9a-f]{32}')
 
 
 def _validate_host(host):
@@ -42,7 +44,7 @@ def _validate_port(port):
 def config(value):
     """Validate dashboard settings; raise ValueError on invalid input."""
     if (not isinstance(value, dict) or not _CONFIG_FIELDS <= value.keys()
-            or value.keys() - _CONFIG_FIELDS - {'revision'}):
+            or value.keys() - _CONFIG_FIELDS - {'revision', 'web_arm'}):
         raise ValueError('invalid configuration fields')
     _validate_host(value['host'])
     if not isinstance(value['ups'], str) or not _UPS_NAME.fullmatch(value['ups']):
@@ -56,7 +58,17 @@ def config(value):
     revision = value.get('revision', 0)
     if type(revision) is not int or revision < 0:
         raise ValueError('invalid revision')
+    if 'web_arm' in value:
+        arm_id = value['web_arm']
+        if not isinstance(arm_id, str) or not _INSTALL_ID.fullmatch(arm_id):
+            raise ValueError('invalid web arm ID')
     return dict(value, revision=revision)
+
+
+def config_fingerprint(cfg):
+    """Hash the complete validated configuration in canonical JSON form."""
+    canonical = json.dumps(cfg, sort_keys=True, separators=(',', ':'), allow_nan=False)
+    return hashlib.sha256(canonical.encode('utf-8')).hexdigest()
 
 
 _JSON_MODES = {'config.json': 0o600, 'status.json': 0o644}
@@ -111,7 +123,7 @@ def read_json(directory, name):
 
 
 def write_json(directory, name, value):
-    """Atomically replace an app file without following destination or temp symlinks."""
+    """Atomically replace an app file; persist config replacements before returning."""
     if name not in _JSON_MODES:
         raise ValueError('invalid app file name')
     raw = (json.dumps(value, allow_nan=False, separators=(',', ':')) + '\n').encode('utf-8')
@@ -135,6 +147,9 @@ def write_json(directory, name, value):
                 actual = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
                 if not os.path.samestat(expected, actual):
                     raise OSError('app destination file changed')
+                if name == 'config.json':
+                    # The file sync alone does not persist the rename (including disarms).
+                    os.fsync(directory_fd)
         finally:
             try:
                 os.unlink(temp, dir_fd=directory_fd)
@@ -320,15 +335,11 @@ def discover_ups(host, port):
         raise ValueError('NUT discovery unavailable') from None
 
 
-def policy_bytes(cfg):
-    return (' '.join(str(cfg[key]) for key in ('host', 'ups', 'port', 'threshold')) + '\n').encode('ascii')
-
-
-def arm_marker(path, cfg):
-    """Return the identity of the root approval only for its exact shutdown policy."""
-    if cfg is None or os.geteuid() != 0:
+def _web_arm_marker(path):
+    """Read a host delegation and fingerprint its file for the shutdown guard."""
+    if os.geteuid() != 0:
         return None
-    directory, name = os.path.split(path)
+    directory, name = os.path.split(os.fsdecode(path))
     if not directory or name in {'', '.', '..'}:
         return None
     try:
@@ -336,17 +347,32 @@ def arm_marker(path, cfg):
             parent = os.fstat(directory_fd)
             if parent.st_uid != 0 or parent.st_mode & 0o022:
                 return None
-            expected = policy_bytes(cfg)
             fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
             with os.fdopen(fd, 'rb') as stream:
                 info = os.fstat(fd)
                 if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
-                        or info.st_mode & 0o022 or info.st_nlink != 1
-                        or info.st_size != len(expected) or stream.read(len(expected) + 1) != expected):
+                        or info.st_mode & 0o022 or info.st_nlink != 1 or info.st_size != 33):
                     return None
-                return info.st_dev, info.st_ino, info.st_ctime_ns
+                raw = stream.read(34).decode('ascii')
+                if not raw.endswith('\n') or not _INSTALL_ID.fullmatch(raw[:-1]):
+                    return None
+                current = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                if not os.path.samestat(info, current) or current.st_ctime_ns != info.st_ctime_ns:
+                    return None
+                return raw[:-1], info.st_dev, info.st_ino, info.st_ctime_ns
     except (OSError, ValueError):
         return None
+
+
+def web_arm_id(path):
+    """Return the verified host install generation, not an arm request."""
+    marker = _web_arm_marker(path)
+    return marker[0] if marker is not None else None
+
+
+def _is_armed(cfg, marker):
+    return (cfg is not None and cfg['enabled'] and marker is not None
+            and cfg.get('web_arm') == marker[0])
 
 
 def _poweroff():
@@ -370,10 +396,9 @@ def _settings(directory_fd):
 
 
 class Monitor:
-    def __init__(self, data_dir, arm_file, *, poll=poll_nut, arm=arm_marker,
-                 poweroff=_poweroff, clock=_clock):
+    def __init__(self, data_dir, arm_file, *, poll=poll_nut, poweroff=_poweroff, clock=_clock):
         self.data_dir, self.arm_file = data_dir, arm_file
-        self.poll, self.arm, self.poweroff, self.clock = poll, arm, poweroff, clock
+        self.poll, self.poweroff, self.clock = poll, poweroff, clock
         self.identity = None
         self.requested = False
         self.reset()
@@ -382,24 +407,26 @@ class Monitor:
         self.low_samples = 0
         self.last_low = None
 
-    def publish(self, fd, cfg, armed, state, charge=None, ups_status=None):
+    def publish(self, fd, cfg, marker, state, charge=None, ups_status=None):
         report = dict(timestamp=int(time.time()), state=state, charge=charge,
                       ups_status=ups_status, low_samples=self.low_samples,
-                      armed=armed is not None, revision=cfg['revision'] if cfg else None)
+                      armed=_is_armed(cfg, marker), revision=cfg['revision'] if cfg else None,
+                      config_fingerprint=config_fingerprint(cfg) if cfg is not None else None,
+                      web_arm_id=marker[0] if marker is not None else None)
         write_json(fd, 'status.json', report)
 
-    def unchanged(self, fd, cfg, armed):
+    def unchanged(self, fd, cfg, marker):
         # The current path, not a directory moved away during the poll, must own the decision.
         with _directory(self.data_dir) as current:
             if not os.path.samestat(os.fstat(fd), os.fstat(current)):
                 raise OSError('app directory changed')
         observed, reason = _settings(fd)
-        marker = self.arm(self.arm_file, observed)
-        if observed == cfg and marker == armed:
+        observed_marker = _web_arm_marker(self.arm_file)
+        if observed == cfg and observed_marker == marker:
             return True
         self.reset()
         state = reason or ('paused' if not observed['enabled'] else 'settings-changed')
-        self.publish(fd, observed, marker, state)
+        self.publish(fd, observed, observed_marker, state)
         return False
 
     def measure(self, cfg, start):
@@ -421,25 +448,25 @@ class Monitor:
 
     def _tick(self, fd):
         cfg, reason = _settings(fd)
-        armed = self.arm(self.arm_file, cfg)
+        marker = _web_arm_marker(self.arm_file)
         directory = os.fstat(fd)
-        identity = cfg, armed, directory.st_dev, directory.st_ino
+        identity = cfg, marker, directory.st_dev, directory.st_ino
         if identity != self.identity:
             self.reset()
             self.identity = identity
         if reason or not cfg['enabled']:
             self.reset()
-            self.publish(fd, cfg, armed, reason or 'paused')
+            self.publish(fd, cfg, marker, reason or 'paused')
             return
 
         try:
             now, charge, status, battery, low = self.measure(cfg, self.clock())
         except (ValueError, OSError):
             self.reset()
-            if self.unchanged(fd, cfg, armed):
-                self.publish(fd, cfg, armed, 'disconnected')
+            if self.unchanged(fd, cfg, marker):
+                self.publish(fd, cfg, marker, 'disconnected')
             return
-        if not self.unchanged(fd, cfg, armed):
+        if not self.unchanged(fd, cfg, marker):
             return
 
         if (self.last_low is not None
@@ -453,44 +480,44 @@ class Monitor:
 
         state = 'on-battery' if battery else 'not-on-battery'
         if self.low_samples == LOW_SAMPLES:
-            if armed is None:
+            if not _is_armed(cfg, marker):
                 state = 'dry-run'
             elif self.requested:
                 state = 'shutdown-requested'
             else:
-                self.guard_and_poweroff(fd, cfg, armed)
+                self.guard_and_poweroff(fd, cfg, marker)
                 return
         # Round for the dashboard only; the cutoff uses the exact validated reading.
-        self.publish(fd, cfg, armed, state, math.ceil(charge), status)
+        self.publish(fd, cfg, marker, state, math.ceil(charge), status)
 
-    def guard_and_poweroff(self, fd, cfg, armed):
+    def guard_and_poweroff(self, fd, cfg, marker):
         start = self.clock()
         try:
             _, charge, status, battery, low = self.measure(cfg, start)
         except (ValueError, OSError):
             self.reset()
-            if self.unchanged(fd, cfg, armed):
-                self.publish(fd, cfg, armed, 'disconnected')
+            if self.unchanged(fd, cfg, marker):
+                self.publish(fd, cfg, marker, 'disconnected')
             return
-        if not self.unchanged(fd, cfg, armed):
+        if not self.unchanged(fd, cfg, marker):
             return
         if not low:
             self.reset()
             state = 'on-battery' if battery else 'not-on-battery'
-            self.publish(fd, cfg, armed, state, math.ceil(charge), status)
+            self.publish(fd, cfg, marker, state, math.ceil(charge), status)
             return
-        self.publish(fd, cfg, armed, 'shutdown-requested', math.ceil(charge), status)
-        if not self.unchanged(fd, cfg, armed):
+        self.publish(fd, cfg, marker, 'shutdown-requested', math.ceil(charge), status)
+        if not self.unchanged(fd, cfg, marker):
             return
         if not 0 <= self.clock() - start <= NUT_TIMEOUT:
             self.reset()
-            self.publish(fd, cfg, armed, 'disconnected')
+            self.publish(fd, cfg, marker, 'disconnected')
             return
         try:
             self.poweroff()
         except (OSError, subprocess.SubprocessError):
             self.reset()
-            self.publish(fd, cfg, armed, 'shutdown-failed', math.ceil(charge), status)
+            self.publish(fd, cfg, marker, 'shutdown-failed', math.ceil(charge), status)
         else:
             self.requested = True
 

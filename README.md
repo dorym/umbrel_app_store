@@ -2,9 +2,9 @@
 
 An independent Umbrel community app store containing **MediaDec** (`leoparm-mediadec`), **Tradeshow** (`leoparm-tradeshow`) and **UPS Monitor (NUT)** (`leoparm-nut`). This is not an official Umbrel app-store submission.
 
-## UPS Monitor (NUT) 0.1.1
+## UPS Monitor (NUT) 0.2.0
 
-Monitors a trusted NUT server and shows the host monitor's status, charge, and configuration in Umbrel. The dashboard is available on port `3066` through Umbrel. Enter your NUT server address to find its advertised UPS names. Install the app first, then run the local host installer from the app's `payload` directory and verify dry-run operation before enabling shutdown. See [UPS Monitor setup and safety instructions](docs/nut.md).
+Monitors a trusted NUT server and shows its status and battery charge in Umbrel. Discover UPS names, set the shutdown threshold, and arm, disarm, or pause shutdown from the dashboard. Install or upgrade the host monitor once from the app's local `payload` directory; it starts in dry-run mode. See [UPS Monitor setup and safety instructions](docs/nut.md).
 
 ## MediaDec compatibility and status
 

@@ -48,5 +48,11 @@ elif [ ! -f /home/umbrel/umbrel/custom-hooks/pre-start ] || [ -L /home/umbrel/um
         'if [ -x /home/umbrel/umbrel/custom-hooks/leoparm-nut-start ]; then /bin/sh /home/umbrel/umbrel/custom-hooks/leoparm-nut-start; fi'
 fi
 mv -fT -- "${receipt:?}" /home/umbrel/umbrel/custom-hooks/leoparm-nut/install.sha256
+# Grant only the NUT monitor's web arming protocol, not general host access.
+# A fresh ID invalidates previous web approvals and legacy policy markers.
+grant=$(mktemp /home/umbrel/umbrel/custom-hooks/leoparm-nut/.web-arm.XXXXXXXX)
+trap 'rm -f -- "${grant:?}"' EXIT
+/usr/bin/python3 -I -c 'import secrets; print(secrets.token_hex(16))' > "${grant:?}"
+mv -fT -- "${grant:?}" /home/umbrel/umbrel/custom-hooks/leoparm-nut/armed
 /bin/sh /home/umbrel/umbrel/custom-hooks/leoparm-nut-start
-printf '%s\n' 'Monitor start queued in dry-run mode. Check: sudo systemctl status leoparm-nut-monitor.service'
+printf '%s\n' 'Monitor start queued in dry-run mode. Use the UPS Monitor dashboard to arm or disarm automatic shutdown.'

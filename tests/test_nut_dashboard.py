@@ -129,7 +129,7 @@ class DashboardHTTPTest(unittest.TestCase):
                             'threshold': '31', 'revision': '0'}.items():
             self.assertIn(f'name="{name}" value="{value}"', page)
         self.assertIn('name="enabled" value="1" checked', page)
-        self.assertIn('Automatic shutdown setting: <strong>Paused</strong>', page)
+        self.assertIn('UPS monitoring setting: <strong>Paused</strong>', page)
         self.assertFalse((self.data / 'config.json').exists())
 
     def test_discover_offers_multiple_escaped_names_and_keeps_manual_entry(self):
@@ -206,6 +206,257 @@ class DashboardHTTPTest(unittest.TestCase):
 
     def stored(self):
         return json.loads((self.data / 'config.json').read_text())
+
+    def arming_form(self, action):
+        page = self.request()[2]
+        action_form = re.search(rf'<form method="post" action="/{action}">(.*?)</form>', page, re.S)
+        fields = action_form[1] if action_form else page
+        form = dict(re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]+)">', fields))
+        if action == 'arm':
+            form['confirm'] = '1'
+        return form
+
+    def arming_post(self, action, *, authenticate=True, form=None, updates=None, **overrides):
+        form = dict(self.arming_form(action) if form is None else form)
+        form.update(updates or {})
+        form.update(overrides)
+        return self.request('POST', f'/{action}', urlencode(form, doseq=True),
+                            {'Content-Type': 'application/x-www-form-urlencoded'},
+                            authenticate=authenticate)
+
+    def online_sample(self, **overrides):
+        fingerprint = None
+        if (self.data / 'config.json').exists():
+            cfg = self.monitor.config(self.stored())
+            fingerprint = self.monitor.config_fingerprint(cfg)
+        self.status_sample(**{'state': 'not-on-battery', 'charge': 98,
+                              'ups_status': 'OL', 'low_samples': 0, 'armed': False,
+                              'web_arm_id': 'e' * 32, 'config_fingerprint': fingerprint, **overrides})
+
+    def test_arm_rejects_previous_ups_report_after_revision_reuse(self):
+        self.assertEqual(self.submit(self.form())[0], 303)
+        self.online_sample()
+        confirmation = self.arming_form('arm')
+        replacement = dict(self.stored(), ups='backup')
+        self.monitor.write_json(self.data, 'config.json', replacement)
+
+        self.assertEqual(self.arming_post('arm', form=confirmation)[0], 409)
+        self.assertEqual(self.stored(), replacement)
+        page = self.request()[2]
+        self.assertNotIn('action="/arm"', page)
+        self.assertIn('Configuration pending', page)
+
+    def test_arm_rejects_previous_ups_confirmation_after_revision_reuse(self):
+        self.assertEqual(self.submit(self.form())[0], 303)
+        self.online_sample()
+        confirmation = self.arming_form('arm')
+        replacement = dict(self.stored(), ups='backup')
+        self.monitor.write_json(self.data, 'config.json', replacement)
+        self.online_sample()
+
+        self.assertEqual(self.arming_post('arm', form=confirmation)[0], 409)
+        self.assertEqual(self.stored(), replacement)
+        self.assertEqual(self.arming_post('arm')[0], 303)
+
+    def test_arm_rejects_previous_install_confirmation_after_reinstall(self):
+        self.assertEqual(self.submit(self.form())[0], 303)
+        self.online_sample()
+        confirmation = self.arming_form('arm')
+        before = self.stored()
+        self.online_sample(web_arm_id='d' * 32)
+
+        self.assertEqual(self.arming_post('arm', form=confirmation)[0], 409)
+        self.assertEqual(self.stored(), before)
+        self.assertEqual(self.arming_post('arm')[0], 303)
+        self.assertEqual(self.stored()['web_arm'], 'd' * 32)
+
+    def test_confirmed_arm_uses_host_id_and_only_changes_arming_and_revision(self):
+        self.assertEqual(self.submit(self.form())[0], 303)
+        self.online_sample()
+        before = self.stored()
+
+        status, headers, _ = self.arming_post('arm')
+
+        self.assertEqual(status, 303)
+        self.assertEqual(headers['Location'], '/')
+        self.assertEqual(self.stored(), dict(before, web_arm='e' * 32, revision=2))
+
+    def test_arm_rejects_missing_confirmation_proof_even_with_checked_box_and_csrf(self):
+        self.assertEqual(self.submit(self.form())[0], 303)
+        self.online_sample()
+        before = self.stored()
+        form = self.arming_form('arm')
+        form.pop('arm_proof', None)
+        self.assertEqual(self.arming_post('arm', form=form)[0], 400)
+        self.assertEqual(self.stored(), before)
+
+    def test_arm_requires_explicit_confirmation_and_rejects_browser_supplied_id(self):
+        self.assertEqual(self.submit(self.form())[0], 303)
+        self.online_sample()
+        before = self.stored()
+        for payload in ({'confirm': []}, {'confirm': '0'}, {'confirm': ['1', '1']},
+                        {'arm_proof': 'not-a-digest'}, {'arm_proof': ['0' * 64, '1' * 64]},
+                        {'web_arm_id': 'e' * 32}, {'web_arm': 'e' * 32}):
+            with self.subTest(payload=payload):
+                self.assertEqual(self.arming_post('arm', updates=payload)[0], 400)
+                self.assertEqual(self.stored(), before)
+
+    def test_arm_rechecks_current_host_health_and_install_id_on_submission(self):
+        self.assertEqual(self.submit(self.form())[0], 303)
+        self.online_sample()
+        confirmation = self.arming_form('arm')
+        before = self.stored()
+        for report in ({'timestamp': time.time() - 61}, {'timestamp': time.time() + 60},
+                       {'revision': 0}, {'revision': True}, {'revision': 2},
+                       {'state': 'disconnected'}, {'ups_status': 'OB'}, {'ups_status': 'OL OB'},
+                       {'ups_status': 'OL CAL'}, {'ups_status': 'XOL'}, {'charge': None},
+                       {'web_arm_id': None}, {'web_arm_id': 'E' * 32},
+                       {'web_arm_id': 'e' * 31}, {'web_arm_id': 'e' * 32 + '\n'},
+                       {'web_arm_id': 1}, {'config_fingerprint': None},
+                       {'config_fingerprint': '0' * 64}):
+            with self.subTest(report=report):
+                self.online_sample(**report)
+                self.assertNotIn('action="/arm"', self.request()[2])
+                self.assertEqual(self.arming_post('arm', form=confirmation)[0], 409)
+                self.assertEqual(self.stored(), before)
+
+    def test_arm_requires_saved_and_enabled_settings(self):
+        self.online_sample(revision=0)
+        self.assertEqual(self.arming_post('arm', arm_proof='0' * 64)[0], 409)
+        self.assertFalse((self.data / 'config.json').exists())
+        settings = self.form()
+        del settings['enabled']
+        self.assertEqual(self.submit(settings)[0], 303)
+        self.online_sample()
+        self.assertEqual(self.arming_post('arm', arm_proof='0' * 64)[0], 409)
+        self.assertNotIn('web_arm', self.stored())
+
+    def test_save_clears_request_even_if_caller_passes_arm_field(self):
+        self.assertEqual(self.submit(self.form())[0], 303)
+        self.online_sample()
+        self.assertEqual(self.arming_post('arm')[0], 303)
+        values = self.stored()
+        self.server.save_settings(dict(values, threshold=33), expected_revision=2)
+        self.assertNotIn('web_arm', self.stored())
+        self.assertEqual(self.stored()['revision'], 3)
+        self.assertEqual(self.stored()['threshold'], 33)
+
+    def test_pause_clears_request_even_when_host_report_is_stale(self):
+        self.assertEqual(self.submit(self.form())[0], 303)
+        self.online_sample()
+        self.assertEqual(self.arming_post('arm')[0], 303)
+        self.online_sample(timestamp=time.time() - 600, revision=2, armed=True)
+        settings = self.form()
+        del settings['enabled']
+        self.assertEqual(self.submit(settings)[0], 303)
+        self.assertNotIn('web_arm', self.stored())
+        self.assertFalse(self.stored()['enabled'])
+
+    def test_concurrent_arm_and_settings_save_share_revision_check(self):
+        self.assertEqual(self.submit(self.form())[0], 303)
+        self.online_sample()
+        confirmation = self.arming_form('arm')
+        edited = self.form(threshold='29')
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            arm = pool.submit(self.arming_post, 'arm', form=confirmation)
+            save = pool.submit(self.submit, edited)
+        self.assertEqual(sorted((arm.result()[0], save.result()[0])), [303, 409])
+        stored = self.stored()
+        self.assertEqual(stored['revision'], 2)
+        if arm.result()[0] == 303:
+            self.assertEqual(stored['threshold'], 20)
+            self.assertEqual(stored['web_arm'], 'e' * 32)
+        else:
+            self.assertEqual(stored['threshold'], 29)
+            self.assertNotIn('web_arm', stored)
+
+    def test_disarm_clears_request_even_without_a_host_report(self):
+        self.assertEqual(self.submit(self.form())[0], 303)
+        self.online_sample()
+        self.assertEqual(self.arming_post('arm')[0], 303)
+        before = self.stored()
+        (self.data / 'status.json').unlink()
+
+        self.assertEqual(self.arming_post('disarm')[0], 303)
+
+        del before['web_arm']
+        self.assertEqual(self.stored(), dict(before, revision=3))
+
+    def test_arming_routes_require_auth_csrf_and_current_revision(self):
+        self.assertEqual(self.submit(self.form())[0], 303)
+        self.online_sample()
+        for action in ('arm', 'disarm'):
+            with self.subTest(action=action):
+                before = self.stored()
+                self.assertEqual(self.request('GET', f'/{action}')[0], 404)
+                self.assertEqual(self.arming_post(action, authenticate=False)[0], 401)
+                self.assertEqual(self.arming_post(action, csrf=[])[0], 403)
+                self.assertEqual(self.arming_post(action, csrf='invalid')[0], 403)
+                self.assertEqual(self.arming_post(action, revision=[])[0], 400)
+                self.assertEqual(self.arming_post(action, revision=['1', '2'])[0], 400)
+                self.assertEqual(self.arming_post(action, revision='0')[0], 409)
+                self.assertEqual(self.stored(), before)
+            if action == 'arm':
+                self.assertEqual(self.arming_post('arm')[0], 303)
+
+    def test_arm_confirmation_and_disarm_ui_distinguish_request_from_report(self):
+        self.assertEqual(self.submit(self.form())[0], 303)
+        self.online_sample()
+        page = self.request()[2]
+        self.assertIn('action="/arm"', page)
+        self.assertIn('type="checkbox" name="confirm" value="1" required', page)
+        self.assertNotIn('e' * 32, page)
+        self.assertIn('No web arm request', page)
+        self.assertEqual(self.arming_post('arm')[0], 303)
+
+        page = self.request()[2]
+        self.assertIn('Arm request pending', page)
+        self.assertIn('<dt>Last reported arming</dt><dd>Disarmed (dry run)</dd>', page)
+        self.assertIn('action="/disarm"', page)
+        self.assertNotIn('action="/arm"', page)
+
+        self.online_sample(revision=2, armed=True)
+        page = self.request()[2]
+        self.assertIn('Arm request acknowledged', page)
+        self.assertIn('<dt>Last reported arming</dt><dd>Armed</dd>', page)
+
+        (self.data / 'status.json').unlink()
+        self.assertIn('action="/disarm"', self.request()[2])
+
+    def test_legacy_monitor_has_upgrade_link_and_no_arm_action(self):
+        self.assertEqual(self.submit(self.form())[0], 303)
+        self.status_sample(state='not-on-battery', charge=98, ups_status='OL',
+                           low_samples=0, armed=True)
+        page = self.request()[2]
+        self.assertNotIn('action="/arm"', page)
+        self.assertIn('one-time host installer upgrade', page)
+        self.assertIn('href="#host-monitor-install"', page)
+        self.assertIn('id="host-monitor-install"', page)
+        self.assertIn('saving settings might not disarm automatic shutdown', page)
+        self.assertIn('verify the host reports paused', page)
+        self.assertNotIn('Saving settings disarms automatic shutdown', page)
+
+        paused = self.form()
+        del paused['enabled']
+        self.assertEqual(self.submit(paused)[0], 303)
+        page = self.request()[2]
+        self.assertIn('UPS monitoring setting: <strong>Paused</strong>', page)
+        self.assertIn('<dt>Last reported arming</dt><dd>Armed</dd>', page)
+        self.assertIn('Configuration pending', page)
+        self.status_sample(state='paused', charge=None, ups_status=None, low_samples=0,
+                           armed=False, revision=2)
+        self.assertIn('Paused: the host monitor is not polling the UPS.', self.request()[2])
+
+    def test_discovery_draft_cannot_offer_to_arm_current_saved_config(self):
+        self.assertEqual(self.submit(self.form())[0], 303)
+        self.online_sample()
+        self.assertIn('action="/arm"', self.request()[2])
+        with patch.object(self.monitor, 'discover_ups', return_value=['another-ups']):
+            status, _, page = self.discover(self.form(ups=''))
+        self.assertEqual(status, 200)
+        self.assertIn('value="another-ups"', page)
+        self.assertNotIn('action="/arm"', page)
+        self.assertNotIn('web_arm', self.stored())
 
     def test_save_enables_and_pause_increments_revision(self):
         status, headers, _ = self.submit(self.form())

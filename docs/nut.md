@@ -4,7 +4,7 @@ This community app displays the host monitor's connection status, charge, UPS fl
 
 ## Before installing
 
-- Use a trusted NUT server on a private network. This version uses unauthenticated, unencrypted NUT `GET VAR` traffic, expects both `battery.charge` and `ups.status` to be readable, and does not send any command to switch off the UPS. Restrict TCP access to trusted clients. A party that controls the approved NUT server or can spoof its responses can affect shutdown decisions once armed. Keep **Require Umbrel login** enabled and do not expose the dashboard or NUT to untrusted networks.
+- Use a trusted NUT server on a private network. This version uses unauthenticated, unencrypted NUT `GET VAR` traffic, expects both `battery.charge` and `ups.status` to be readable, and does not send any command to switch off the UPS. Restrict TCP access to trusted clients. The host installer delegates arming to the app: trust users who can sign in to this dashboard and anything that can modify the app's private config. Anyone who controls the configured NUT server or can spoof its responses can affect shutdown decisions once armed. Keep **Require Umbrel login** enabled and do not expose the dashboard or NUT to untrusted networks.
 - The Umbrel host needs Python 3.9+ at `/usr/bin/python3`, systemd, and Umbrel's custom pre-start runner. Use the built-in screen at **Settings → Advanced Settings → Terminal → Umbrel** (the system/host terminal, not **App**) or SSH to the host. Confirm `systemctl cat umbrel-custom-pre-start.service` succeeds for reboot integration. The host install defaults to `/home/umbrel/umbrel`; keep the app's data in internal storage.
 - If an earlier UPS hook or monitor already performs real shutdowns, inspect and disable that old monitor first. Dry-run applies only to this new monitor. The installer keeps any unrelated `pre-start` file intact.
 
@@ -38,17 +38,7 @@ This community app displays the host monitor's connection status, charge, UPS fl
 
 The monitor samples every 15 seconds, with an 8-second NUT query deadline. At or below the threshold, three consecutive low samples and a fresh confirmation are required before the host requests a clean `systemctl poweroff`. `OB` must be present; only `LB`, `DISCHRG`, or `RB` may accompany it. `OL`, `CAL`, other flags, failed or malformed reads, and settings changes break the streak. Data files and cached UI values never authorize shutdown by themselves. The first and third qualifying samples are normally about 30 seconds apart; leave additional battery runtime for the host to finish shutting down.
 
-When satisfied with dry-run and ready for the server to shut down during an outage, **arm on the host**. Replace the example values with the exact dashboard host, UPS name, port, and threshold, in that order. Use one space between fields and omit `%`:
-
-```sh
-printf '%s\n' 'ups.lan main 3493 20' | sudo tee /home/umbrel/umbrel/custom-hooks/leoparm-nut/armed >/dev/null
-```
-
-Only the approved combination can cause a shutdown. Different settings run in dry-run mode until approved on the host; restoring the exact approved values restores that approval. Pause/resume does not change host approval. Verify the dashboard shows a fresh **Armed** report for the intended settings. To revoke approval on the host:
-
-```sh
-sudo rm -f /home/umbrel/umbrel/custom-hooks/leoparm-nut/armed
-```
+When satisfied with dry-run, use **Arm automatic shutdown** in the dashboard while the correct UPS is online and the monitor reports fresh readings for the saved settings. Confirm that these settings may power off Umbrel during an outage. Wait for the dashboard to report **Armed**. Use **Disarm** to return to dry-run; monitoring continues. Saving settings, including pausing or resuming, disarms automatic shutdown. You can arm the new settings once the monitor acknowledges them. None of these actions needs the host terminal.
 
 The systemd service intentionally runs when the dashboard is closed or its container is stopped. To suspend polling from the app, **pause monitoring and save**, then wait for the monitor to acknowledge the setting. For immediate service control use the host:
 
@@ -63,7 +53,9 @@ A UPS/NUT server that is down, signals stale driver data with a protocol error, 
 
 ## Upgrades and removal
 
-App updates refresh the payload when the app starts, but don't replace the separately installed host executables. To update the host bundle, pause and disarm, review the new files under `payload`, and rerun `sudo /bin/sh ./install.sh` from that directory. Repeat dry-run verification before arming. If you set up the boot hook manually, confirm it still references the helper. The dashboard can discover UPS names without reinstalling the host monitor.
+App updates refresh the payload when the app starts, but don't replace the separately installed host executables. If upgrading from 0.1.x, **pause monitoring and verify the host reports Paused** before running the new `sudo /bin/sh ./install.sh` once from `payload` in the Umbrel host terminal. A legacy monitor can stay armed when the app alone is updated or settings are saved; a reported pause stops shutdown decisions, but does not remove a legacy host approval. The installer revokes old approvals and starts the new host monitor in dry-run. After that, use the web dashboard for normal operation. For future host bundle upgrades, pause and disarm, review the new files and repeat dry-run verification after installing. If you set up the boot hook manually, confirm it still references the helper.
+
+Before rolling back the app or restoring app data, disarm and verify the host reports Disarmed. For a restore that could contain an old arm request, stop the host service first. A saved arm request restored under the same host installation can otherwise re-arm it. Re-run the host installer to rotate its approval ID before resuming monitoring, then verify dry-run status. Rolling back only the dashboard does not stop or disarm the separately installed host service.
 
 Run the host uninstaller **before** removing the app in Umbrel:
 

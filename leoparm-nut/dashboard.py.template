@@ -4,10 +4,12 @@ import argparse
 from base64 import b64encode
 from datetime import datetime, timezone
 from html import escape
+import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import math
 import os
 from pathlib import Path
+import re
 import secrets
 import threading
 import time
@@ -43,6 +45,14 @@ class StaleSettings(Exception):
     pass
 
 
+class ArmingUnavailable(Exception):
+    pass
+
+
+class StaleConfirmation(Exception):
+    pass
+
+
 class DashboardServer(ThreadingHTTPServer):
     def __init__(self, address, data_dir, password):
         if len(password) < 16:
@@ -50,6 +60,7 @@ class DashboardServer(ThreadingHTTPServer):
         self.data_dir = Path(data_dir)
         self.login = b64encode(('admin:' + password).encode('utf-8'))
         self.csrf = secrets.token_urlsafe(32)
+        self._arm_key = secrets.token_bytes(32)
         self.config_lock = threading.Lock()
         super().__init__(address, Handler)
 
@@ -72,46 +83,113 @@ class DashboardServer(ThreadingHTTPServer):
                 revision = 0
             if expected_revision != revision:
                 raise StaleSettings
-            validated = monitor.config(dict(values, revision=revision + 1))
+            candidate = dict(values, revision=revision + 1)
+            candidate.pop('web_arm', None)
+            validated = monitor.config(candidate)
             monitor.write_json(self.data_dir, 'config.json', validated)
+
+    def arm_confirmation(self, fingerprint, arm_id):
+        message = f'nut-dashboard-arm:{fingerprint}:{arm_id}'.encode('ascii')
+        return hmac.digest(self._arm_key, message, 'sha256').hex()
+
+    def set_arming(self, expected_revision, *, arm, proof=None):
+        with self.config_lock:
+            settings = self.settings()
+            if expected_revision != settings['revision']:
+                raise StaleSettings
+            if arm:
+                sample, _ = read_status(self.data_dir)
+                fingerprint = settings_fingerprint(settings)
+                arm_id = online_arm_id(settings, sample, fingerprint)
+                if arm_id is None:
+                    raise ArmingUnavailable
+                if proof is None or not hmac.compare_digest(proof, self.arm_confirmation(fingerprint, arm_id)):
+                    raise StaleConfirmation
+                settings['web_arm'] = arm_id
+            elif settings.pop('web_arm', None) is None:
+                return
+            settings['revision'] += 1
+            updated = monitor.config(settings)
+            monitor.write_json(self.data_dir, 'config.json', updated)
 
 
 def nonnegative_int(value):
     return type(value) is int and value >= 0
 
 
-def status_details(data_dir, settings):
-    mode = 'Active' if settings['enabled'] else 'Paused'
-    heading = f'<h2>Status</h2><p>Automatic shutdown setting: <strong>{mode}</strong></p>'
-    pending = '<p>Configuration pending: waiting for the host monitor to report this revision.</p>'
+def read_status(data_dir):
     try:
-        sample = monitor.read_json(data_dir, 'status.json')
-        if not isinstance(sample, dict):
-            raise ValueError('invalid status object')
-        timestamp = sample['timestamp']
-        state = sample['state']
-        charge = sample['charge']
-        ups_status = sample['ups_status']
-        low_samples = sample['low_samples']
-        armed = sample['armed']
-        revision = sample['revision']
-        if (type(timestamp) not in (int, float) or not math.isfinite(timestamp) or timestamp < 0
-                or not isinstance(state, str) or not state
-                or (charge is not None and (type(charge) not in (int, float) or not 0 <= charge <= 100))
-                or (ups_status is not None and not isinstance(ups_status, str))
-                or not nonnegative_int(low_samples) or type(armed) is not bool
-                or (revision is not None and not nonnegative_int(revision))):
-            raise ValueError('invalid status fields')
-        updated = datetime.fromtimestamp(timestamp, timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')
+        return parse_status(monitor.read_json(data_dir, 'status.json'))
     except FileNotFoundError:
-        return heading + '<p>Disconnected: no report from the host monitor.</p>' + (
-            pending if settings['host'] else '')
+        return None, 'Disconnected: no report from the host monitor.'
     except (OSError, ValueError, KeyError, OverflowError, RecursionError):
-        return heading + '<p>Invalid status: the host monitor report is unreadable or malformed.</p>'
+        return None, 'Invalid status: the host monitor report is unreadable or malformed.'
 
-    age = time.time() - timestamp
+
+def parse_status(sample):
+    if not isinstance(sample, dict):
+        raise ValueError('invalid status object')
+    timestamp = sample['timestamp']
+    state = sample['state']
+    charge = sample['charge']
+    ups_status = sample['ups_status']
+    revision = sample['revision']
+    if (type(timestamp) not in (int, float) or not math.isfinite(timestamp) or timestamp < 0
+            or not isinstance(state, str) or not state
+            or (charge is not None and (type(charge) not in (int, float) or not 0 <= charge <= 100))
+            or (ups_status is not None and not isinstance(ups_status, str))
+            or not nonnegative_int(sample['low_samples']) or type(sample['armed']) is not bool
+            or (revision is not None and not nonnegative_int(revision))):
+        raise ValueError('invalid status fields')
+    updated = datetime.fromtimestamp(timestamp, timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')
+    return sample, updated
+
+
+def fresh(sample):
+    return -15 <= time.time() - sample['timestamp'] <= STALE_AFTER
+
+
+def valid_arm_id(value):
+    return isinstance(value, str) and re.fullmatch(r'[0-9a-f]{32}', value) is not None
+
+
+def valid_hex_digest(value):
+    return isinstance(value, str) and re.fullmatch(r'[0-9a-f]{64}', value) is not None
+
+
+def settings_fingerprint(settings):
+    # The dashboard's empty defaults are not a validated host configuration.
+    return monitor.config_fingerprint(settings) if settings['host'] else None
+
+
+def report_matches(settings, sample, fingerprint):
+    return (fingerprint is not None and sample['revision'] == settings['revision']
+            and sample.get('config_fingerprint') == fingerprint)
+
+
+def online_arm_id(settings, sample, fingerprint):
+    if (not settings['enabled'] or sample is None or not fresh(sample)
+            or not report_matches(settings, sample, fingerprint) or sample['state'] != 'not-on-battery'
+            or sample['charge'] is None or sample['low_samples'] != 0):
+        return None
+    flags = set((sample['ups_status'] or '').split())
+    arm_id = sample.get('web_arm_id')
+    if 'OL' in flags and not flags.intersection(('OB', 'CAL')) and valid_arm_id(arm_id):
+        return arm_id
+    return None
+
+
+def status_details(settings, sample, updated, fingerprint):
+    mode = 'Active' if settings['enabled'] else 'Paused'
+    heading = f'<h2>Status</h2><p>UPS monitoring setting: <strong>{mode}</strong></p>'
+    pending = '<p>Configuration pending: waiting for the host monitor to report the saved settings.</p>'
+    if sample is None:
+        return heading + f'<p>{updated}</p>' + (pending if settings['host'] else '')
+
+    state, charge, ups_status, low_samples, armed, revision = (
+        sample[key] for key in ('state', 'charge', 'ups_status', 'low_samples', 'armed', 'revision'))
     state_key = state.lower().replace('_', '-')
-    if not -15 <= age <= STALE_AFTER:
+    if not fresh(sample):
         health = 'Stale: the last report is not current.'
     elif 'invalid' in state_key:
         health = 'Invalid: the host monitor reports an error.'
@@ -135,12 +213,63 @@ def status_details(data_dir, settings):
         ('Last reported arming', 'Armed' if armed else 'Disarmed (dry run)'),
     )
     rows = ''.join(f'<dt>{name}</dt><dd>{escape(value)}</dd>' for name, value in fields)
-    awaiting_revision = revision != settings['revision'] and (revision is not None or settings['host'])
+    if 'config_fingerprint' in sample or valid_arm_id(sample.get('web_arm_id')):
+        awaiting_settings = (revision is not None or fingerprint is not None) and not report_matches(
+            settings, sample, fingerprint)
+    else:
+        # Legacy reports remain visible, but revision alone never authorizes arming.
+        awaiting_settings = revision != settings['revision'] and (revision is not None or settings['host'])
     return (heading + f'<p><strong>{health}</strong></p>'
-            + (pending if awaiting_revision else '') + f'<dl>{rows}</dl>')
+            + (pending if awaiting_settings else '') + f'<dl>{rows}</dl>')
 
 
-def page(settings, token, details, error='', *, names=None):
+def arming_controls(settings, sample, fingerprint, token, proof, *, has_draft):
+    fields = (f'<input type="hidden" name="csrf" value="{escape(token)}">'
+              f'<input type="hidden" name="revision" value="{settings["revision"]}">')
+    requested_id = settings.get('web_arm')
+    reported_id = sample.get('web_arm_id') if sample is not None else None
+    current = sample is not None and fresh(sample) and report_matches(settings, sample, fingerprint)
+    if requested_id is not None:
+        if not current:
+            plan = 'Arm request pending: waiting for a current host report for the saved settings.'
+        elif sample['armed'] and reported_id == requested_id:
+            plan = 'Arm request acknowledged by the host monitor.'
+        else:
+            plan = 'Arm requested, but the host monitor has not confirmed arming.'
+        action = (f'<form method="post" action="/disarm">{fields}'
+                  '<button type="submit">Disarm automatic shutdown</button></form>')
+    else:
+        plan = 'No web arm request.'
+        if current and sample['armed']:
+            plan += ' The host reports armed anyway; check the host installation.'
+        elif sample is not None and sample['armed']:
+            plan += ' Waiting for a current report to confirm disarming.'
+        if has_draft:
+            action = '<p>Save and verify your settings before arming.</p>'
+        elif proof is not None:
+            target = escape(f'{settings["ups"]} on {settings["host"]} (port {settings["port"]})')
+            action = (f'<form method="post" action="/arm">{fields}'
+                      f'<input type="hidden" name="arm_proof" value="{proof}">'
+                      f'<p>Saved settings: UPS <strong>{target}</strong>; shutdown threshold '
+                      f'<strong>{settings["threshold"]}%</strong>.</p>'
+                      '<label><input type="checkbox" name="confirm" value="1" required> '
+                      'I authorize the host monitor to shut down Umbrel automatically on low battery '
+                      'using these saved settings.</label>'
+                      '<button type="submit">Arm automatic shutdown</button></form>')
+        else:
+            action = '<p>To arm, save enabled settings and wait for a current ONLINE report for them.</p>'
+    upgrade = ''
+    if not valid_arm_id(reported_id) or not valid_hex_digest(sample.get('config_fingerprint')):
+        upgrade = ('<p role="alert">With an older host monitor, saving settings might not disarm automatic '
+                   'shutdown. Clear Enable monitoring and save to pause monitoring, then refresh and '
+                   'verify the host reports paused in a fresh report before upgrading the host monitor.</p>'
+                   '<p>If the host monitor is not installed or is from an older version, '
+                   'follow the <a href="#host-monitor-install">one-time host installer upgrade '
+                   'or installation instructions</a>.</p>')
+    return f'<h2>Automatic shutdown</h2><p>{plan}</p>{action}{upgrade}'
+
+
+def page(settings, token, details, controls, error='', *, names=None):
     def field(name, label, kind='text', limits=''):
         return (f'<label>{label}<input type="{kind}" name="{name}" '
                 f'value="{escape(str(settings[name]))}" {limits}></label>')
@@ -166,13 +295,13 @@ def page(settings, token, details, error='', *, names=None):
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>NUT UPS Monitor</title>{STYLE}</head><body><main>
 <h1>NUT UPS Monitor</h1>
+{message}
 <section>
 {details}
 <p><a href="/">Refresh status</a></p>
 </section>
 <section>
 <h2>Settings</h2>
-{message}
 <form method="post" action="/settings">
 <input type="hidden" name="csrf" value="{escape(token)}">
 <input type="hidden" name="revision" value="{escape(str(settings['revision']))}">
@@ -183,12 +312,15 @@ def page(settings, token, details, error='', *, names=None):
 {field('threshold', 'Shutdown threshold (%)', 'number', 'min="1" max="100" required')}
 <label><input type="checkbox" name="enabled" value="1"{selected}> Enable monitoring</label>
 <p>To pause polling and shutdown decisions, clear the checkbox and save. To resume, check it and save.</p>
-<p>The monitor runs in dry-run mode unless these exact NUT server, UPS and threshold settings are approved on the host.</p>
+<p>Saving settings clears the web arm request. Check the host report to verify that automatic shutdown is disarmed.</p>
 <button type="submit">Save settings</button>
 <button type="submit" formaction="/discover" formnovalidate>Find UPS names</button>
 </form>
 </section>
 <section>
+{controls}
+</section>
+<section id="host-monitor-install">
 <h2>Install the host monitor</h2>
 <p>The dashboard cannot shut down Umbrel by itself. In Umbrel, open Settings → Advanced Settings → Terminal, then open the <strong>host terminal</strong>, not App.</p>
 <p>First run <code>cd /home/umbrel/umbrel/app-data/leoparm-nut/payload</code>. From that directory, run <code>sudo /bin/sh ./install.sh</code>.</p>
@@ -251,8 +383,15 @@ class Handler(BaseHTTPRequestHandler):
             # Never carry a newer revision into an older draft, even if settings
             # change while the network request is in flight.
             code, error = 409, f'{STALE_SETTINGS} Refresh status to load them.'
-        details = status_details(self.server.data_dir, settings)
-        body = page(settings if draft is None else draft, self.server.csrf, details, error, names=names)
+        sample, updated = read_status(self.server.data_dir)
+        fingerprint = settings_fingerprint(settings)
+        arm_id = online_arm_id(settings, sample, fingerprint) if draft is None else None
+        proof = self.server.arm_confirmation(fingerprint, arm_id) if arm_id is not None else None
+        details = status_details(settings, sample, updated, fingerprint)
+        controls = arming_controls(settings, sample, fingerprint, self.server.csrf, proof,
+                                   has_draft=draft is not None)
+        body = page(settings if draft is None else draft, self.server.csrf, details, controls,
+                    error, names=names)
         body = body.encode('utf-8', errors='replace')
         self.send_payload(code, body, 'text/html; charset=utf-8')
 
@@ -269,7 +408,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.authorize():
             return
-        if self.path not in ('/settings', '/discover'):
+        if self.path not in ('/settings', '/discover', '/arm', '/disarm'):
             self.send_error(404)
             return
         lengths = self.headers.get_all('Content-Length', [])
@@ -310,6 +449,9 @@ class Handler(BaseHTTPRequestHandler):
                                                          self.server.csrf.encode('ascii')):
             self.send_error(403)
             return
+        if self.path in ('/arm', '/disarm'):
+            self.change_arming(form, arm=self.path == '/arm')
+            return
         fields = {'host', 'ups', 'port', 'threshold', 'revision'}
         if (not fields <= form.keys() or form.keys() - fields - {'enabled'}
                 or any(len(values) != 1 for values in form.values())
@@ -335,6 +477,34 @@ class Handler(BaseHTTPRequestHandler):
             return
         except OSError:
             self.render(503, 'Could not save settings. Check access to the shared data directory.')
+            return
+        self.send_payload(303, headers=(('Location', '/'),))
+
+    def change_arming(self, form, *, arm):
+        revision = form.pop('revision', [])
+        proof = form.pop('arm_proof', []) if arm else []
+        if (len(revision) != 1 or form != ({'confirm': ['1']} if arm else {})
+                or (arm and (len(proof) != 1 or not valid_hex_digest(proof[0])))):
+            self.send_error(400)
+            return
+        try:
+            self.server.set_arming(form_int(revision[0], 20), arm=arm, proof=proof[0] if arm else None)
+        except StaleSettings:
+            self.render(409, STALE_SETTINGS)
+            return
+        except ArmingUnavailable:
+            self.render(409, 'Cannot arm without saved, enabled settings and a current ONLINE UPS report '
+                        'for those settings from a web-capable host monitor.')
+            return
+        except StaleConfirmation:
+            self.render(409, 'The saved settings or host installation changed since confirmation. '
+                        'Review the current settings and confirm again.')
+            return
+        except (ValueError, RecursionError):
+            self.render(400, 'Invalid settings or revision.')
+            return
+        except OSError:
+            self.render(503, 'Could not save arming changes. Check access to the shared data directory.')
             return
         self.send_payload(303, headers=(('Location', '/'),))
 
