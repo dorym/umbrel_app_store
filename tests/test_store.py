@@ -7,7 +7,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 APP_ID = "leoparm-mediadec"
 APP = ROOT / APP_ID
-IMAGE = "leoparm/mediadec:0.1.7@sha256:88ded0e831757883fdfa1a98fe39ec4914087ad94fb83a0079bc9dfae5851833"
+IMAGE = "leoparm/mediadec:0.1.8@sha256:5eb99ce8b2abd33ee02c7ae8dc79ecd02eab8e38814c9577ff36a81de3202ce7"
 
 
 class StoreTests(unittest.TestCase):
@@ -27,7 +27,7 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(manifest["manifestVersion"], 2.0)
         self.assertEqual(manifest["storage"], {"dataRoot": "data"})
         self.assertEqual(manifest["name"], "MediaDec")
-        self.assertEqual(manifest["version"], "0.1.7-umbrel.1")
+        self.assertEqual(manifest["version"], "0.1.8-umbrel.1")
         image_tag = self.load_yaml(APP / "docker-compose.yml")["services"]["server"]["image"].split(":", 1)[1].split("@", 1)[0]
         app_version, package_revision = manifest["version"].split("-umbrel.")
         self.assertEqual(app_version, image_tag)
@@ -39,8 +39,8 @@ class StoreTests(unittest.TestCase):
         self.assertTrue(manifest["deterministicPassword"])
         for field in ("path", "defaultPassword"):
             self.assertEqual(manifest[field], "")
-        self.assertIn("Radarr", manifest["releaseNotes"])
-        self.assertIn("Sonarr", manifest["releaseNotes"])
+        for phrase in ("auto-refresh off", "1, 3, 6, 12, 24, 48, or 72 hours", "manual scans still work"):
+            self.assertIn(phrase, manifest["releaseNotes"])
         self.assertEqual(manifest["folderAccess"], [{
             "id": "media-library", "name": "Media Library",
             "note": "Appears at /Media. MediaDec can rename, rewrite, or delete files. Use a test folder first.",
