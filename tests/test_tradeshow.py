@@ -65,7 +65,7 @@ class TradeshowPackageTests(unittest.TestCase):
         self.assertEqual(sorted(m["id"] for m in manifests), ["leoparm-mediadec", "leoparm-nut", APP_ID])
         self.assertEqual(len({m["port"] for m in manifests}), len(manifests))
         mediadec = next(m for m in manifests if m["id"] == "leoparm-mediadec")
-        self.assertEqual(mediadec["version"], "0.1.8-umbrel.1")
+        self.assertEqual(mediadec["version"], "0.1.9-umbrel.1")
 
     def test_original_local_icon_has_no_external_or_executable_content(self):
         path = ROOT / "assets" / "tradeshow.svg"

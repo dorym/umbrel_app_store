@@ -5,7 +5,7 @@ services:
       APP_HOST: leoparm-mediadec_server_1
       APP_PORT: 3000
   server:
-    image: leoparm/mediadec:0.1.8@sha256:5eb99ce8b2abd33ee02c7ae8dc79ecd02eab8e38814c9577ff36a81de3202ce7
+    image: leoparm/mediadec:0.1.9@sha256:b83d3520cea436b53b29f8fd60e622f3cdf38e1aa468211e4730a49488b09165
     platform: linux/amd64
     command:
       - /bin/sh

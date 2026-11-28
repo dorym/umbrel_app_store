@@ -10,8 +10,8 @@ Monitors a trusted NUT server and shows its status and battery charge in Umbrel.
 
 - Requires **umbrelOS 2.0 or newer** for configurable folder access.
 - **x86_64 / linux/amd64 only.** The published image does not contain a linux/arm64 application image; ARM devices are unsupported. An attestation entry marked `unknown/unknown` is not another supported architecture. This is an intentional community-package limitation, not compliance with the official store's dual-architecture requirement.
-- Package version **0.1.8-umbrel.1** identifies **MediaDec 0.1.8 + Umbrel packaging revision 1**. The application image is: `leoparm/mediadec:0.1.8@sha256:5eb99ce8b2abd33ee02c7ae8dc79ecd02eab8e38814c9577ff36a81de3202ce7`. Future packaging-only updates increment the `-umbrel.N` suffix; the prefix always matches the image's application version. The digest fixes the exact image even if its tag changes.
-- In **Settings → Media library auto-refresh**, choose **Off** or every **1, 3, 6, 12, 24, 48, or 72 hours**, then click **Save**. The default stays hourly. Off also skips the startup scan, but you can still run a manual scan. This setting does not change Radarr/Sonarr sync.
+- Package version **0.1.9-umbrel.1** identifies **MediaDec 0.1.9 + Umbrel packaging revision 1**. The application image is: `leoparm/mediadec:0.1.9@sha256:b83d3520cea436b53b29f8fd60e622f3cdf38e1aa468211e4730a49488b09165`. Future packaging-only updates increment the `-umbrel.N` suffix; the prefix always matches the image's application version. The digest fixes the exact image even if its tag changes.
+- In **Settings → Media library auto-refresh**, choose **Off** or every **1, 3, 6, 12, 24, 48, or 72 hours**, then click **Save**. The default stays hourly. No scan runs at startup. The schedule resumes from the last successful scan or begins at startup if none is recorded. The Jobs page shows the next scheduled scan or that auto-refresh is off. Manual scans remain available. This setting does not change Radarr/Sonarr sync.
 - This package has **not been tested through Umbrel**. The isolated Docker smoke test of the earlier 0.1.6 image verified seeded login, API authentication, settings, synthetic-video listing/rename/probing, password changes, and restart persistence. It does not prove Umbrel proxy/HTTPS behavior, folder-picker integration, or hardware acceleration. See [verification evidence](docs/verification.md).
 
 ## Tradeshow 0.1.1
@@ -20,7 +20,7 @@ Tradeshow is now available as **0.1.1-umbrel.1** on x86_64 (amd64), using the di
 
 **Security limitation:** upstream Next.js 15.3.1 remains affected by the open **SEC-01** framework issue. Keep **Require Umbrel login** enabled and do not expose this release directly to untrusted traffic. Packaging does not patch the application. See [Tradeshow setup, persistence and verification limits](docs/tradeshow.md). Actual installation and proxy behavior have not been tested through Umbrel.
 
-The MediaDec port, data mounts and bootstrap settings are unchanged in 0.1.8.
+The MediaDec port, data mounts and bootstrap settings are unchanged in 0.1.9.
 
 ## MediaDec installation and first use
 
@@ -56,7 +56,7 @@ This is a **fresh app-data** installation, **not a migration** of any existing D
 
 The compose package uses Umbrel's proxy and network injection. It requests no raw host ports, host network, Docker socket, devices, elevated capabilities, or privileged mode. It retains the image's bundled runtime user and entrypoint; arbitrary-UID compatibility has not been established here. Treat mounted data and the shared container network as security boundaries requiring separate runtime review.
 
-A public container image exposes compiled application code and bundled image/dependency files. Publishing an image does **not** publish external data mounts by default; any data copied into an image during its build is a separate concern. The bounded [image audit](docs/mediadec-image-audit.md) inspected every layer of the earlier 0.1.6 image (not 0.1.8) and found no user-data or service-credential leak; it documents the framework build artifacts and public self-test fixtures that triggered scanners. This is not a vulnerability or application-security certification.
+A public container image exposes compiled application code and bundled image/dependency files. Publishing an image does **not** publish external data mounts by default; any data copied into an image during its build is a separate concern. The bounded [image audit](docs/mediadec-image-audit.md) inspected every layer of the earlier 0.1.6 image (not 0.1.9) and found no user-data or service-credential leak; it documents the framework build artifacts and public self-test fixtures that triggered scanners. This is not a vulnerability or application-security certification.
 
 ## Development checks
 

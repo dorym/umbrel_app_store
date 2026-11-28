@@ -33,7 +33,7 @@ jobs:
           --volume "$PWD/leoparm-mediadec/discovery.cjs.template:/discovery.cjs:ro"
           --volume "$PWD/tests/bootstrap.test.cjs:/bootstrap.test.cjs:ro"
           --volume "$PWD/tests/discovery.test.cjs:/discovery.test.cjs:ro"
-          leoparm/mediadec:0.1.8@sha256:5eb99ce8b2abd33ee02c7ae8dc79ecd02eab8e38814c9577ff36a81de3202ce7
+          leoparm/mediadec:0.1.9@sha256:b83d3520cea436b53b29f8fd60e622f3cdf38e1aa468211e4730a49488b09165
           --test /bootstrap.test.cjs /discovery.test.cjs
   tradeshow:
     runs-on: ubuntu-latest
