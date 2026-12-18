@@ -2,11 +2,11 @@
 
 ## Package and image
 
-- Package: **0.1.2-umbrel.1**, app ID `leoparm-tradeshow`.
-- Pinned public image: `leoparm/tradeshow:0.1.2@sha256:6df502db63c37fc05cde7a1f48afb668356a134856fa578f925d2e9ce0cecc9e`.
+- Package: **0.1.3**, app ID `leoparm-tradeshow`.
+- Pinned public image: `leoparm/tradeshow:0.1.3@sha256:b5f806f02e814ca91aafbcb0512e995b2773b65f818e3c0bce6b17cdc1a94bf0`.
 - Platform: **linux/amd64 / x86_64 only**; no arm64 image is available.
-- Image config digest: `sha256:ebed80242c0f0d0cb27cc39bb1d0cb597e717d3b099dfd1c6e246d2aaf10ce64`.
-- Source release: [`0.1.2`](https://github.com/dorym/tradeshow/tree/0.1.2). The native-image test checks the baked version in the UI.
+- Image config digest: `sha256:15677f294d5c6f451429f8a964e8fe29ad97fa1850ff202be38bf05d81dff17f`.
+- Source release: [`0.1.3`](https://github.com/dorym/tradeshow/tree/0.1.3). The native-image test checks the baked version in the UI.
 - Requires **umbrelOS 2.0** for this package's movable app-data contract. HTTPS browser port **3057**; internal server port **3000**. It does not collide with this store's MediaDec port 3009. Device-wide port availability and real Umbrel installation remain separate checks.
 
 This is an independent community package, not an official multi-architecture App Store submission. The existing MediaDec package is retained unchanged.
@@ -43,7 +43,9 @@ The package uses `app_proxy`, retains Umbrel login, and exposes no raw host port
 
 ## Verification boundaries
 
-The release candidate passed **12 native runtime checks** using the packaged Node and SQLite binaries, a temporary SQLite database, and synthetic records. The checks covered the baked 0.1.2 version, migrations, manual setup, authenticated account operations, cookie prefixes, and persistence across server restarts. This workspace has no Docker daemon, so the checks exercised the staged runtime filesystem, not the container or Umbrel lifecycle. The store workflow runs the same checks inside Docker against the digest-pinned image.
+umbrelOS 2.1.1's community app page renders the manifest description under About but does not pass a release timeline to the app page. The description starts with What's new and links to [release history](tradeshow-changelog.md). The separate manifest `releaseNotes` field is still populated for the app update dialog.
+
+The release candidate passed **12 native runtime checks** using the packaged Node and SQLite binaries, a temporary SQLite database, and synthetic records. The checks covered the baked 0.1.3 version, migrations, manual setup, authenticated account operations, cookie prefixes, and persistence across server restarts. This workspace has no Docker daemon, so the checks exercised the staged runtime filesystem, not the container or Umbrel lifecycle. The store workflow runs the same checks inside Docker against the digest-pinned image.
 
 This package has **not been tested through Umbrel**. Raw-image tests do not prove a real app-store install, HTTP/HTTPS proxy, 2FA gate, external-storage relocation, app update/backup restoration, device-wide port availability or physical-device browser behavior. No live financial data is used for packaging checks, and **no all-layer secrets audit** is claimed. The earlier source-context assessment and `.dockerignore` regression are not an audit of all image layers or historical releases.
 
@@ -56,7 +58,7 @@ From the store repository, with Docker available:
 ```sh
 docker run --rm --network none --entrypoint node \
   --volume "$PWD/tests/tradeshow-image.test.cjs:/tradeshow-image.test.cjs:ro" \
-  leoparm/tradeshow:0.1.2@sha256:6df502db63c37fc05cde7a1f48afb668356a134856fa578f925d2e9ce0cecc9e \
+  leoparm/tradeshow:0.1.3@sha256:b5f806f02e814ca91aafbcb0512e995b2773b65f818e3c0bce6b17cdc1a94bf0 \
   --test /tradeshow-image.test.cjs
 ```
 
