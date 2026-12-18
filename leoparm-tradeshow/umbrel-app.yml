@@ -5,7 +5,7 @@ storage:
 category: finance
 name: Tradeshow
 icon: https://raw.githubusercontent.com/dorym/umbrel_app_store/main/assets/tradeshow.svg
-version: "0.1.1-umbrel.1"
+version: "0.1.2-umbrel.1"
 tagline: Track portfolios, accounts, transactions, and market data
 description: >-
   Launch through Umbrel over HTTPS using the device hostname. On first launch, use Create admin account to choose your own email and a password of at least 12 characters. There is no shared or pre-seeded login. Keep Require Umbrel login enabled.
@@ -15,7 +15,12 @@ description: >-
 
 
   Tradeshow is a self-hosted investment portfolio tracker with accounts, transactions, CSV/JSON and supported brokerage imports, holdings, and market/foreign-exchange data. Financial records stay in app-private SQLite storage. Market data and calculations are not financial advice or trading-grade guarantees. This is a fresh installation, not a migration of another deployment.
-releaseNotes: ""
+releaseNotes: |-
+  **What’s new in Tradeshow 0.1.2**
+
+  - **Portfolio:** Fixes average cost for later purchases after a same-day buy and sell leaves you with zero shares.
+  - **Meitav:** Imports newer activity workbooks even when the optional tax-estimate column is missing.
+  - **Import review:** Sorts parsed transactions by date, oldest first, without changing the order of rows from the same day.
 developer: LeoParm
 website: https://github.com/dorym/umbrel_app_store
 dependencies: []

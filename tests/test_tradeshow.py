@@ -7,7 +7,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 APP_ID = "leoparm-tradeshow"
 APP = ROOT / APP_ID
-IMAGE = "leoparm/tradeshow:0.1.1@sha256:804ce66897bf26772fda742e31eed8c8c35661a4f6a803773b009abcb21848fe"
+IMAGE = "leoparm/tradeshow:0.1.2@sha256:6df502db63c37fc05cde7a1f48afb668356a134856fa578f925d2e9ce0cecc9e"
 
 
 class TradeshowPackageTests(unittest.TestCase):
@@ -22,12 +22,14 @@ class TradeshowPackageTests(unittest.TestCase):
         self.assertEqual(manifest["name"], "Tradeshow")
         self.assertEqual(manifest["manifestVersion"], 2.0)
         self.assertEqual(manifest["storage"], {"dataRoot": "data"})
-        self.assertEqual(manifest["version"], "0.1.1-umbrel.1")
+        self.assertEqual(manifest["version"], "0.1.2-umbrel.1")
         self.assertEqual(manifest["category"], "finance")
         self.assertEqual(manifest["port"], 3057)
         self.assertTrue(manifest.get("requiresHttps", False))
-        for name in ("defaultUsername", "defaultPassword", "path", "releaseNotes"):
+        for name in ("defaultUsername", "defaultPassword", "path"):
             self.assertEqual(manifest[name], "")
+        for note in ("cost", "Meitav", "date"):
+            self.assertIn(note, manifest["releaseNotes"])
         for name in ("dependencies", "gallery"):
             self.assertEqual(manifest[name], [])
         self.assertFalse(manifest.get("deterministicPassword", False))
@@ -83,7 +85,7 @@ class TradeshowPackageTests(unittest.TestCase):
         path = ROOT / "docs" / "tradeshow.md"
         self.assertTrue(path.is_file())
         text = path.read_text()
-        for phrase in ("0.1.1-umbrel.1", IMAGE, "APP_SEED", "AUTH_SECRET", "Create admin account",
+        for phrase in ("0.1.2-umbrel.1", IMAGE, "APP_SEED", "AUTH_SECRET", "Create admin account",
                        "Require Umbrel login", "not a migration", "SEC-01", "15.3.1", "arm64",
                        "not been tested through Umbrel", "financial advice", "3057", "no all-layer"):
             self.assertIn(phrase, text)

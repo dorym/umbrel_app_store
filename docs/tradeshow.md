@@ -2,11 +2,11 @@
 
 ## Package and image
 
-- Package: **0.1.1-umbrel.1**, app ID `leoparm-tradeshow`.
-- Pinned public image: `leoparm/tradeshow:0.1.1@sha256:804ce66897bf26772fda742e31eed8c8c35661a4f6a803773b009abcb21848fe`.
-- Real platform: **linux/amd64 / x86_64 only**. The registry index's unknown/unknown entry is provenance, not arm64 support.
-- Architecture image/config digest: `sha256:9e1c5a3d04c4cb4ecb869841259971a26608e70a2a8484da36603fee5dd81592`.
-- Source release tag `0.1.1` identifies commit `0de68ae97d14dbdbe203ccdfad634f40e956a5f3`. The image has no version ENV/OCI label, so baked UI version verification is part of the native-image test, not inferred from its tag.
+- Package: **0.1.2-umbrel.1**, app ID `leoparm-tradeshow`.
+- Pinned public image: `leoparm/tradeshow:0.1.2@sha256:6df502db63c37fc05cde7a1f48afb668356a134856fa578f925d2e9ce0cecc9e`.
+- Platform: **linux/amd64 / x86_64 only**; no arm64 image is available.
+- Image config digest: `sha256:ebed80242c0f0d0cb27cc39bb1d0cb597e717d3b099dfd1c6e246d2aaf10ce64`.
+- Source release: [`0.1.2`](https://github.com/dorym/tradeshow/tree/0.1.2). The native-image test checks the baked version in the UI.
 - Requires **umbrelOS 2.0** for this package's movable app-data contract. HTTPS browser port **3057**; internal server port **3000**. It does not collide with this store's MediaDec port 3009. Device-wide port availability and real Umbrel installation remain separate checks.
 
 This is an independent community package, not an official multi-architecture App Store submission. The existing MediaDec package is retained unchanged.
@@ -43,9 +43,9 @@ The package uses `app_proxy`, retains Umbrel login, and exposes no raw host port
 
 ## Verification boundaries
 
-The registry tag/index/platform/config metadata were read anonymously. All **12 offline package contracts passed**. Against the exact pinned published image, **12 native-image tests passed**, with no failures or skips, using synthetic records and temporary SQLite state with external networking disabled. They verified baked UI version 0.1.1, all packaged migrations, manual setup through the real server action, scrypt admin creation, absence/rejection of demo credentials, CSRF/wrong-password rejection, authenticated account create/update/read/delete, namespaced Secure cookies, canonical HTTPS callbacks, server-process restart persistence, and stable-secret session behavior. Two callback-origin assertions were observed failing without AUTH_URL and passing after the canonical-HTTPS configuration was added. All task-created test containers were removed and their absence read back. These are not host-reboot or Umbrel lifecycle tests.
+The release candidate passed **12 native runtime checks** using the packaged Node and SQLite binaries, a temporary SQLite database, and synthetic records. The checks covered the baked 0.1.2 version, migrations, manual setup, authenticated account operations, cookie prefixes, and persistence across server restarts. This workspace has no Docker daemon, so the checks exercised the staged runtime filesystem, not the container or Umbrel lifecycle. The store workflow runs the same checks inside Docker against the digest-pinned image.
 
-This package has **not been tested through Umbrel**. Raw-image tests do not prove a real app-store install, HTTP/HTTPS proxy, 2FA gate, external-storage relocation, app update/backup restoration, device-wide port availability or physical-device browser behavior. No live financial data is used for packaging checks, and **no all-layer secrets audit** of the published 0.1.1 image is claimed. The earlier source-context assessment and `.dockerignore` regression are not an audit of all image layers or historical releases.
+This package has **not been tested through Umbrel**. Raw-image tests do not prove a real app-store install, HTTP/HTTPS proxy, 2FA gate, external-storage relocation, app update/backup restoration, device-wide port availability or physical-device browser behavior. No live financial data is used for packaging checks, and **no all-layer secrets audit** is claimed. The earlier source-context assessment and `.dockerignore` regression are not an audit of all image layers or historical releases.
 
 A public container image exposes compiled application code and bundled dependencies even if the Git source repository is private. Persistent external data is separate only if it was not copied into the image at build time.
 
@@ -56,7 +56,7 @@ From the store repository, with Docker available:
 ```sh
 docker run --rm --network none --entrypoint node \
   --volume "$PWD/tests/tradeshow-image.test.cjs:/tradeshow-image.test.cjs:ro" \
-  leoparm/tradeshow:0.1.1@sha256:804ce66897bf26772fda742e31eed8c8c35661a4f6a803773b009abcb21848fe \
+  leoparm/tradeshow:0.1.2@sha256:6df502db63c37fc05cde7a1f48afb668356a134856fa578f925d2e9ce0cecc9e \
   --test /tradeshow-image.test.cjs
 ```
 
