@@ -1,5 +1,9 @@
 # Tradeshow release history
 
+## 0.1.4
+
+- Keep login redirects on the HTTPS origin already open in the browser. The Umbrel package keeps its internal canonical Auth.js URL but no longer sends the browser from a reachable Tailnet address to an unresolvable `.local` hostname. The remote origin still needs working HTTPS and network access.
+
 ## 0.1.3
 
 - Reapplied the 0.1.2 fixes on top of the published 0.1.1 release. The 0.1.2 tag remains unchanged and is superseded by 0.1.3.

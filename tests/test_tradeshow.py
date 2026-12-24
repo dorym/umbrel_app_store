@@ -7,7 +7,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 APP_ID = "leoparm-tradeshow"
 APP = ROOT / APP_ID
-IMAGE = "leoparm/tradeshow:0.1.3@sha256:b5f806f02e814ca91aafbcb0512e995b2773b65f818e3c0bce6b17cdc1a94bf0"
+IMAGE = "leoparm/tradeshow:0.1.4@sha256:666cbf1b03cf636d974cfc62cc7f397a8637a0e7f800aebad0fb27f0678dfd7b"
 
 
 class TradeshowPackageTests(unittest.TestCase):
@@ -22,18 +22,18 @@ class TradeshowPackageTests(unittest.TestCase):
         self.assertEqual(manifest["name"], "Tradeshow")
         self.assertEqual(manifest["manifestVersion"], 2.0)
         self.assertEqual(manifest["storage"], {"dataRoot": "data"})
-        self.assertEqual(manifest["version"], "0.1.3")
+        self.assertEqual(manifest["version"], "0.1.4")
         self.assertEqual(manifest["category"], "finance")
         self.assertEqual(manifest["port"], 3057)
         self.assertTrue(manifest.get("requiresHttps", False))
         for name in ("defaultUsername", "defaultPassword", "path"):
             self.assertEqual(manifest[name], "")
-        for note in ("cost", "Meitav", "date"):
+        for note in ("HTTPS", "Tailscale", "hostname"):
             self.assertIn(note, manifest["releaseNotes"])
         # The native timeline is not rendered on Umbrel's community app page.
         about = manifest["description"]
         self.assertTrue(about.startswith("**What's new**"))
-        versions = ("0.1.3", "0.1.1", "0.1.0")
+        versions = ("0.1.4", "0.1.3", "0.1.1", "0.1.0")
         positions = [about.index(f"**{version}**") for version in versions]
         self.assertEqual(positions, sorted(positions))
         self.assertIn("docs/tradeshow-changelog.md", about)
@@ -63,6 +63,7 @@ class TradeshowPackageTests(unittest.TestCase):
             "SQLITE_PATH": "/app/data/tradeshow.db", "AUTH_SECRET": "${APP_SEED}",
             "AUTH_TRUST_HOST": "true", "AUTH_COOKIE_NAMESPACE": APP_ID,
             "AUTH_URL": "https://${DEVICE_DOMAIN_NAME}:${APP_PROXY_PORT}",
+            "AUTH_SAME_ORIGIN_REDIRECTS": "true",
         })
         self.assertEqual(server["volumes"], ["${APP_DATA_DIR}/data:/app/data"])
         self.assertEqual(server["restart"], "on-failure")
@@ -95,7 +96,7 @@ class TradeshowPackageTests(unittest.TestCase):
         path = ROOT / "docs" / "tradeshow.md"
         self.assertTrue(path.is_file())
         text = path.read_text()
-        for phrase in ("0.1.3", IMAGE, "APP_SEED", "AUTH_SECRET", "Create admin account",
+        for phrase in ("0.1.4", IMAGE, "APP_SEED", "AUTH_SECRET", "Create admin account",
                        "Require Umbrel login", "not a migration", "SEC-01", "15.3.1", "arm64",
                        "not been tested through Umbrel", "financial advice", "3057", "no all-layer"):
             self.assertIn(phrase, text)

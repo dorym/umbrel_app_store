@@ -2,11 +2,11 @@
 
 ## Package and image
 
-- Package: **0.1.3**, app ID `leoparm-tradeshow`.
-- Pinned public image: `leoparm/tradeshow:0.1.3@sha256:b5f806f02e814ca91aafbcb0512e995b2773b65f818e3c0bce6b17cdc1a94bf0`.
+- Package: **0.1.4**, app ID `leoparm-tradeshow`.
+- Pinned public image: `leoparm/tradeshow:0.1.4@sha256:666cbf1b03cf636d974cfc62cc7f397a8637a0e7f800aebad0fb27f0678dfd7b`.
 - Platform: **linux/amd64 / x86_64 only**; no arm64 image is available.
-- Image config digest: `sha256:15677f294d5c6f451429f8a964e8fe29ad97fa1850ff202be38bf05d81dff17f`.
-- Source release: [`0.1.3`](https://github.com/dorym/tradeshow/tree/0.1.3). The native-image test checks the baked version in the UI.
+- Image config digest: `sha256:3194ee6ce83c48b1068e67591530ca0062e6b5699bc6099221dfc3ac4c91fc01`.
+- Source release: [`0.1.4`](https://github.com/dorym/tradeshow/tree/0.1.4). The native-image test checks the baked version in the UI.
 - Requires **umbrelOS 2.0** for this package's movable app-data contract. HTTPS browser port **3057**; internal server port **3000**. It does not collide with this store's MediaDec port 3009. Device-wide port availability and real Umbrel installation remain separate checks.
 
 This is an independent community package, not an official multi-architecture App Store submission. The existing MediaDec package is retained unchanged.
@@ -37,7 +37,7 @@ This is a fresh app-data installation, **not a migration** of an existing deploy
 
 `AUTH_SECRET` receives `${APP_SEED}`. Umbrel documents APP_SEED as a stable, per-app/per-install HMAC-derived value, appropriate for one application session secret. It is not an upstream provider credential or login password. Keeping it stable across restarts avoids intentionally rotating the session signing/encryption secret every time the container starts. No real seed is committed, printed or written into an image by this package.
 
-`AUTH_COOKIE_NAMESPACE=leoparm-tradeshow` separates these cookies from other Tradeshow deployments on the same host. `AUTH_TRUST_HOST=true` permits the intended trusted Umbrel reverse proxy. This image did **not** preserve the public callback origin from forwarded headers alone: a native test reproduced redirects to the internal `0.0.0.0` address. The package therefore sets `AUTH_URL=https://${DEVICE_DOMAIN_NAME}:${APP_PROXY_PORT}` and `requiresHttps: true`. Umbrel opens the canonical HTTPS device hostname on port 3057; plain-HTTP login, direct IP access, alternate domains and Tor origins are not supported by this package configuration. This is a deployment configuration workaround, not a rebuilt application image or a claim that the upstream origin-detection bug is fixed. Simulated forwarded-header checks are not verification of actual Umbrel HTTPS/certificate/CSRF integration.
+`AUTH_COOKIE_NAMESPACE=leoparm-tradeshow` isolates cookies from other deployments. `AUTH_URL=https://${DEVICE_DOMAIN_NAME}:${APP_PROXY_PORT}` keeps Auth.js internal actions and Secure cookies consistent; `AUTH_SAME_ORIGIN_REDIRECTS=true` returns host-independent browser paths. Test coverage simulates LAN and Tailnet addresses. An alternate address needs a reachable HTTPS endpoint and a certificate trusted by the device; the package does not configure Tailscale, DNS or certificates.
 
 The package uses `app_proxy`, retains Umbrel login, and exposes no raw host port. It requests no privileged mode, host networking, devices, Docker socket, extra capabilities, broad host mounts, or another app's files. It retains the image's default runtime identity; arbitrary-UID compatibility has not been established here. There is no custom startup hook or credential-bootstrap helper.
 
@@ -45,7 +45,7 @@ The package uses `app_proxy`, retains Umbrel login, and exposes no raw host port
 
 umbrelOS 2.1.1's community app page renders the manifest description under About but does not pass a release timeline to the app page. The description starts with What's new and links to [release history](tradeshow-changelog.md). The separate manifest `releaseNotes` field is still populated for the app update dialog.
 
-The release candidate passed **12 native runtime checks** using the packaged Node and SQLite binaries, a temporary SQLite database, and synthetic records. The checks covered the baked 0.1.3 version, migrations, manual setup, authenticated account operations, cookie prefixes, and persistence across server restarts. This workspace has no Docker daemon, so the checks exercised the staged runtime filesystem, not the container or Umbrel lifecycle. The store workflow runs the same checks inside Docker against the digest-pinned image.
+The release candidate passed **13 native runtime checks** using the packaged Node and SQLite binaries, a temporary SQLite database, and synthetic records. The checks covered the baked 0.1.4 version, migrations, manual setup, authenticated account operations, cookie prefixes, and persistence across server restarts. This workspace has no Docker daemon, so the checks exercised the staged runtime filesystem, not the container or Umbrel lifecycle. The store workflow runs the same checks inside Docker against the digest-pinned image.
 
 This package has **not been tested through Umbrel**. Raw-image tests do not prove a real app-store install, HTTP/HTTPS proxy, 2FA gate, external-storage relocation, app update/backup restoration, device-wide port availability or physical-device browser behavior. No live financial data is used for packaging checks, and **no all-layer secrets audit** is claimed. The earlier source-context assessment and `.dockerignore` regression are not an audit of all image layers or historical releases.
 
@@ -58,7 +58,7 @@ From the store repository, with Docker available:
 ```sh
 docker run --rm --network none --entrypoint node \
   --volume "$PWD/tests/tradeshow-image.test.cjs:/tradeshow-image.test.cjs:ro" \
-  leoparm/tradeshow:0.1.3@sha256:b5f806f02e814ca91aafbcb0512e995b2773b65f818e3c0bce6b17cdc1a94bf0 \
+  leoparm/tradeshow:0.1.4@sha256:666cbf1b03cf636d974cfc62cc7f397a8637a0e7f800aebad0fb27f0678dfd7b \
   --test /tradeshow-image.test.cjs
 ```
 

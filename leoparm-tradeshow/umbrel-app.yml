@@ -5,10 +5,13 @@ storage:
 category: finance
 name: Tradeshow
 icon: https://raw.githubusercontent.com/dorym/umbrel_app_store/main/assets/tradeshow.svg
-version: "0.1.3"
+version: "0.1.4"
 tagline: Track portfolios, accounts, transactions, and market data
 description: >-
   **What's new**
+
+
+  **0.1.4** — Sign-in stays on the HTTPS address you opened instead of redirecting from the Tailscale address to the local Umbrel hostname.
 
 
   **0.1.3** — Builds on 0.1.1. Fixes average cost after same-day round trips, accepts Meitav workbooks without the tax-estimate column, and sorts import review by date.
@@ -31,14 +34,11 @@ description: >-
 
   Tradeshow is a self-hosted investment portfolio tracker with accounts, transactions, CSV/JSON and supported brokerage imports, holdings, and market/foreign-exchange data. Financial records stay in app-private SQLite storage. Market data and calculations are not financial advice or trading-grade guarantees. Updates retain existing Tradeshow data. A fresh installation does not migrate data from a separate deployment.
 releaseNotes: |-
-  **What's new in Tradeshow 0.1.3**
+  **What's new in Tradeshow 0.1.4**
 
-  - **Release base:** Includes the changes from the published 0.1.1 release.
-  - **Portfolio:** Fixes average cost for later purchases after a same-day buy and sell leaves you with zero shares.
-  - **Meitav:** Imports newer activity workbooks even when the optional tax-estimate column is missing.
-  - **Import review:** Sorts parsed transactions by date, oldest first, without changing the order of rows from the same day.
+  Sign-in stays on the HTTPS address you opened instead of redirecting to the local Umbrel hostname. This fixes the Tradeshow redirect when the Tailscale address already reaches the app over trusted HTTPS.
 
-  [Notes for 0.1.1 and 0.1.0](https://github.com/dorym/umbrel_app_store/blob/main/docs/tradeshow-changelog.md)
+  [Earlier release notes](https://github.com/dorym/umbrel_app_store/blob/main/docs/tradeshow-changelog.md)
 developer: LeoParm
 website: https://github.com/dorym/umbrel_app_store
 dependencies: []

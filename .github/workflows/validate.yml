@@ -46,5 +46,5 @@ jobs:
         run: >-
           docker run --rm --network none --entrypoint node
           --volume "$PWD/tests/tradeshow-image.test.cjs:/tradeshow-image.test.cjs:ro"
-          leoparm/tradeshow:0.1.3@sha256:b5f806f02e814ca91aafbcb0512e995b2773b65f818e3c0bce6b17cdc1a94bf0
+          leoparm/tradeshow:0.1.4@sha256:666cbf1b03cf636d974cfc62cc7f397a8637a0e7f800aebad0fb27f0678dfd7b
           --test /tradeshow-image.test.cjs

@@ -4,7 +4,7 @@
 // Run from the store root:
 // docker run --rm --network none --entrypoint node \
 //   -v "$PWD/tests/tradeshow-image.test.cjs:/tradeshow-image.test.cjs:ro" \
-//   leoparm/tradeshow:0.1.3@sha256:b5f806f02e814ca91aafbcb0512e995b2773b65f818e3c0bce6b17cdc1a94bf0 \
+//   leoparm/tradeshow:0.1.4@sha256:666cbf1b03cf636d974cfc62cc7f397a8637a0e7f800aebad0fb27f0678dfd7b \
 //   --test /tradeshow-image.test.cjs
 // The image WORKDIR must be /app. Only a fresh /tmp directory is used for state.
 // Forwarded HTTPS below is HTTP loopback with proxy headers: NOT TLS/browser QA.
@@ -52,7 +52,7 @@ async function stopServer() {
   children.delete(target);
 }
 
-async function startServer(secret = SECRET) {
+async function startServer(secret = SECRET, sameOriginRedirects = false) {
   await stopServer();
   const probe = net.createServer();
   await new Promise((resolve, reject) => {
@@ -65,7 +65,8 @@ async function startServer(secret = SECRET) {
   const env = { ...process.env, NODE_ENV: 'production', HOSTNAME: '0.0.0.0',
     PORT: String(port), SQLITE_PATH: dbPath, AUTH_SECRET: secret,
     AUTH_TRUST_HOST: 'true', AUTH_COOKIE_NAMESPACE: NAMESPACE,
-    AUTH_URL: 'https://tradeshow.synthetic.invalid:3057' };
+    AUTH_URL: 'https://tradeshow.synthetic.invalid:3057',
+    AUTH_SAME_ORIGIN_REDIRECTS: sameOriginRedirects ? 'true' : 'false' };
   // Match the package's canonical Umbrel HTTPS URL; inherited alternatives must not override it.
   for (const key of ['NEXTAUTH_URL', 'NEXT_PHASE', 'NODE_OPTIONS']) delete env[key];
   startError = undefined;
@@ -89,12 +90,12 @@ async function startServer(secret = SECRET) {
   throw new Error('native standalone server readiness timeout');
 }
 
-function client(https = true) {
+function client(https = true, hostname = 'tradeshow.synthetic.invalid') {
   const jar = new Map();
   const setCookies = [];
   // Preserve the public Host just as a reverse proxy does; Next normalizes
   // loopback IP hostnames to localhost, so transport and application origins differ.
-  const publicOrigin = () => `${https ? 'https' : 'http'}://tradeshow.synthetic.invalid:3057`;
+  const publicOrigin = () => `${https ? 'https' : 'http'}://${hostname}:3057`;
   return {
     jar, setCookies, publicOrigin,
     async request(route, options = {}) {
@@ -174,7 +175,7 @@ function assertCookies(c, secure) {
 
 function migrationSnapshot() {
   const journal = JSON.parse(fs.readFileSync(`${APP}/drizzle/meta/_journal.json`, 'utf8'));
-  assert.equal(journal.entries.length, 17, 'v0.1.3 ships all seventeen migrations');
+  assert.equal(journal.entries.length, 17, 'v0.1.4 ships all seventeen migrations');
   return inspectDatabase(db => {
     assert.equal(db.pragma('integrity_check', { simple: true }), 'ok');
     assert.equal(db.pragma('journal_mode', { simple: true }), 'wal');
@@ -194,7 +195,7 @@ function migrationSnapshot() {
 }
 
 let http, accountId, migrations, httpCallback, httpsCallback, httpsRedirectOrigin;
-describe('published Tradeshow 0.1.3 native image', { concurrency: false, timeout: 180000 }, () => {
+describe('published Tradeshow 0.1.4 native image', { concurrency: false, timeout: 180000 }, () => {
   before(async () => {
     assert.equal(process.cwd(), APP, 'execute inside the published image at its /app WORKDIR');
     assert.ok(fs.existsSync(`${APP}/server.js`));
@@ -214,11 +215,11 @@ describe('published Tradeshow 0.1.3 native image', { concurrency: false, timeout
     if (root) fs.rmSync(root, { recursive: true, force: true });
   });
 
-  test('empty SQLite is migrated by real handlers; setup HTML contains baked v0.1.3 and no demo account', async () => {
+  test('empty SQLite is migrated by real handlers; setup HTML contains baked v0.1.4 and no demo account', async () => {
     const response = await http.request('/setup');
     assert.equal(response.status, 200);
     const html = await response.text();
-    assert.match(html, />v(?:<!-- -->)?0\.1\.3</);
+    assert.match(html, />v(?:<!-- -->)?0\.1\.4</);
     assert.match(html, /Create admin account/);
     assert.doesNotMatch(html, /demo@tradeshow\.app|Demo credentials/i);
     assert.match(html, /name="\$ACTION_ID_[a-f0-9]+"/i);
@@ -266,7 +267,7 @@ describe('published Tradeshow 0.1.3 native image', { concurrency: false, timeout
     const page = await http.request('/login');
     assert.equal(page.status, 200);
     const loginHtml = await page.text();
-    assert.match(loginHtml, />v(?:<!-- -->)?0\.1\.3</);
+    assert.match(loginHtml, />v(?:<!-- -->)?0\.1\.4</);
     assert.doesNotMatch(loginHtml, /demo@tradeshow\.app|Demo credentials/i);
     const repeated = await http.request('/setup', { method: 'POST', headers: { origin: http.publicOrigin() }, body: form });
     await repeated.text();
@@ -371,6 +372,29 @@ describe('published Tradeshow 0.1.3 native image', { concurrency: false, timeout
       callback: 'https://tradeshow.synthetic.invalid:3057/accounts',
       redirectOrigin: 'https://tradeshow.synthetic.invalid:3057',
     });
+  });
+
+  test('Umbrel relative redirects preserve LAN and Tailnet origin through the real sign-in form', async () => {
+    await startServer(SECRET, true);
+    try {
+      for (const hostname of ['tradeshow.synthetic.invalid', '100.64.1.2', 'umbrel.example-tailnet.ts.net']) {
+        const c = client(true, hostname);
+        const anonymous = await c.request('/accounts');
+        assert.equal(anonymous.headers.get('location'), '/login');
+        const loginPage = await c.request('/login');
+        const formAction = (await loginPage.text()).match(/name="(\$ACTION_ID_[a-f0-9]+)"/i);
+        assert.ok(formAction);
+        const form = new FormData();
+        form.set(formAction[1], '');
+        form.set('username', EMAIL);
+        form.set('password', PASSWORD);
+        const signedIn = await c.request('/login', { method: 'POST', headers: { origin: c.publicOrigin() }, body: form });
+        assert.equal(signedIn.status, 303);
+        assert.equal(signedIn.headers.get('location'), '/');
+        assert.equal((await c.json('/api/auth/session')).body.user.email, EMAIL);
+        assert.equal((await c.request('/accounts')).status, 200);
+      }
+    } finally { await startServer(); }
   });
 
   test('authenticated delete persists through a final server restart without seeding demo data', async () => {
